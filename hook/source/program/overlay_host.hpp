@@ -11,12 +11,23 @@
 
 namespace ounce_overlay {
 
-constexpr int kHubW    = 620;
-constexpr int kHubH    = 440;
-constexpr int kDrawerW = 380;
-constexpr int kDrawerH = 600;
-static_assert(kDrawerW * kDrawerH <= kHubW * kHubH,
-              "Tesla Left-Drawer must fit inside existing Hub staging buffer");
+constexpr int kHubMinW      = 480;
+constexpr int kHubMinH      = 340;
+constexpr int kHubW         = 620;
+constexpr int kHubH         = 440;
+constexpr int kHubMaxW      = 1240;
+constexpr int kHubMaxH      = 880;
+constexpr int kDrawerMinW   = 320;
+constexpr int kDrawerMinH   = 420;
+constexpr int kDrawerW      = 380;
+constexpr int kDrawerH      = 600;
+constexpr int kDrawerMaxW   = 760;
+constexpr int kDrawerMaxH   = 1000;
+constexpr int kHubMaxPixels = kHubMaxW * kHubMaxH;
+constexpr int kUiScaleMin   = 100;
+constexpr int kUiScaleMax   = 200;
+static_assert(kDrawerMaxW * kDrawerMaxH <= kHubMaxPixels,
+              "Tesla Left-Drawer max size must fit inside Hub staging buffer");
 constexpr int kHudMaxW = 360;
 constexpr int kHudMaxH = 340;
 
@@ -89,6 +100,13 @@ bool     hostIsRebindingCombo();
 /// Hub layout mode (persisted in overlay.layout).
 HubLayout hostGetLayout();
 void      hostSetLayout(HubLayout layout);
+
+/// Hub dimensions (for active layout) & UI scale (persisted in overlay.*).
+void hostGetHubSize(int* out_w, int* out_h);
+void hostSetHubSize(int w, int h);
+int  hostGetUiScalePercent();
+void hostSetUiScalePercent(int pct);
+void hostApplySizePreset(int preset_idx); // 0=Small, 1=Medium, 2=Large, 3=XL
 
 /// Introspection for the built-in Modules overview tab.
 struct HostEntrySummary {

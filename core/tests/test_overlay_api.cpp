@@ -223,7 +223,7 @@ int main() {
     OunceTelemetry tel{};
 
     std::vector<uint8_t> hud_rgb(ounce_overlay::kHudMaxW * ounce_overlay::kHudMaxH * 3, 0);
-    std::vector<uint8_t> hub_rgb(ounce_overlay::kHubW * ounce_overlay::kHubH * 3, 0);
+    std::vector<uint8_t> hub_rgb(ounce_overlay::kHubMaxPixels * 3, 0);
 
     // Frame 1 (closed): HUD renders via MangoHud example module, Base Hub stays closed.
     ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
@@ -257,11 +257,32 @@ int main() {
     assert(cpp_mod.draws >= 1);
 
     size_t non_bg = 0;
-    for (size_t i = 0; i < hub_rgb.size(); i += 3) {
+    const size_t hub_bytes = static_cast<size_t>(ounce_overlay::kHubW) *
+                             static_cast<size_t>(ounce_overlay::kHubH) * 3u;
+    for (size_t i = 0; i < hub_bytes; i += 3) {
         if (hub_rgb[i] != 14 || hub_rgb[i + 1] != 16 || hub_rgb[i + 2] != 20)
             ++non_bg;
     }
     assert(non_bg > 50000);
+
+    // Test resizable ImGui presets (Large / XL), custom size + UI scale, and 720p auto-clamping!
+    ounce_overlay::hostApplySizePreset(3); // XL: 1240x880 @ 175%
+    int rw = 0, rh = 0;
+    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &rw, &rh));
+    assert(rw == 1240 && rh == 880);
+    assert(ounce_overlay::hostGetUiScalePercent() == 175);
+
+    // On a 720p swapchain, XL (1240x880) must auto-clamp instead of failing to draw.
+    OunceFrameInfo fi720 = fi;
+    fi720.swapchain_width  = 1280;
+    fi720.swapchain_height = 720;
+    ounce_overlay::hostBeginFrame(fi720, tel, 0, 1.0f / 60.0f);
+    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &rw, &rh));
+    assert(rw <= 1280 - 64 && rh <= 720 - 64 && rw > 400 && rh > 300);
+
+    // Restore 4K swapchain and Small preset before Tesla drawer check.
+    ounce_overlay::hostApplySizePreset(0);
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
 
     // Test Tesla Left-Drawer layout + drill-in + B pop-back + close!
     ounce_overlay::hostSetLayout(ounce_overlay::HubLayout::TeslaDrawer);

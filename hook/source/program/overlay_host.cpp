@@ -96,11 +96,19 @@ uint64_t       g_prev_buttons = 0;
 uint64_t       g_buttons_pressed = 0;
 float          g_last_dt = 1.0f / 60.0f;
 
-// Tesla-inspired configurable launch combo & layout state (persisted via overlay.*).
+// Tesla-inspired configurable launch combo, layout & resize state (persisted via overlay.*).
 constexpr uint64_t kDefaultToggleCombo = OUNCE_BTN_PLUS | OUNCE_BTN_MINUS;
 constexpr uint64_t kValidComboMask     = 0xFFFFULL;
 uint64_t       g_toggle_combo          = kDefaultToggleCombo;
 HubLayout      g_hub_layout            = HubLayout::CetTwoPane;
+int            g_hub_w                 = kHubW;
+int            g_hub_h                 = kHubH;
+int            g_drawer_w              = kDrawerW;
+int            g_drawer_h              = kDrawerH;
+int            g_ui_scale_pct          = 100;
+int            g_applied_scale_pct     = 0;
+ImFont*        g_font_regular          = nullptr;
+ImFont*        g_font_large            = nullptr;
 bool           g_drawer_in_module      = false;
 int            g_rebind_state          = 0; // 0=idle, 1=wait_release, 2=capturing
 uint64_t       g_rebind_peak           = 0;
@@ -785,42 +793,88 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                     if (const_tex_a == 0) continue;
                 }
 
-                for (int y = min_y; y <= max_y; ++y) {
-                    const float py = static_cast<float>(y) + 0.5f;
-                    for (int x = min_x; x <= max_x; ++x) {
-                        const float px = static_cast<float>(x) + 0.5f;
-                        const float w0 = edgeFn(p1->pos.x, p1->pos.y, p2->pos.x, p2->pos.y, px, py);
-                        const float w1 = edgeFn(p2->pos.x, p2->pos.y, p0->pos.x, p0->pos.y, px, py);
-                        const float w2 = edgeFn(p0->pos.x, p0->pos.y, p1->pos.x, p1->pos.y, px, py);
-                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f)
-                            continue;
+                const float dx01 = p1->pos.x - p0->pos.x;
+                const float dy01 = p1->pos.y - p0->pos.y;
+                const float dx12 = p2->pos.x - p1->pos.x;
+                const float dy12 = p2->pos.y - p1->pos.y;
+                const float dx20 = p0->pos.x - p2->pos.x;
+                const float dy20 = p0->pos.y - p2->pos.y;
 
-                        uint32_t alpha = a0;
-                        if (same_uv) {
-                            alpha = (alpha * const_tex_a + 127u) / 255u;
-                        } else if (g_font_alpha && g_font_w > 0 && g_font_h > 0) {
-                            const float l0 = w0 * inv_area;
-                            const float l1 = w1 * inv_area;
-                            const float l2 = w2 * inv_area;
-                            const float u = l0 * p0->uv.x + l1 * p1->uv.x + l2 * p2->uv.x;
-                            const float v = l0 * p0->uv.y + l1 * p1->uv.y + l2 * p2->uv.y;
-                            const int tx = std::clamp(static_cast<int>(u * static_cast<float>(g_font_w)), 0, g_font_w - 1);
-                            const int ty = std::clamp(static_cast<int>(v * static_cast<float>(g_font_h)), 0, g_font_h - 1);
-                            alpha = (alpha * g_font_alpha[ty * g_font_w + tx] + 127u) / 255u;
-                        }
-                        if (alpha == 0) continue;
+                const float start_px = static_cast<float>(min_x) + 0.5f;
+                const float start_py = static_cast<float>(min_y) + 0.5f;
+                float w0_row = edgeFn(p1->pos.x, p1->pos.y, p2->pos.x, p2->pos.y, start_px, start_py);
+                float w1_row = edgeFn(p2->pos.x, p2->pos.y, p0->pos.x, p0->pos.y, start_px, start_py);
+                float w2_row = edgeFn(p0->pos.x, p0->pos.y, p1->pos.x, p1->pos.y, start_px, start_py);
 
-                        uint8_t* dst = rgb + (y * w + x) * 3;
-                        if (alpha == 255) {
-                            dst[0] = r0;
-                            dst[1] = g0;
-                            dst[2] = b0;
-                        } else {
-                            const uint32_t ia = 255u - alpha;
-                            dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
-                            dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
-                            dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                if (same_uv) {
+                    const uint32_t alpha = (static_cast<uint32_t>(a0) * const_tex_a + 127u) / 255u;
+                    if (alpha == 0) continue;
+                    const uint32_t ia = 255u - alpha;
+                    for (int y = min_y; y <= max_y; ++y) {
+                        float w0 = w0_row;
+                        float w1 = w1_row;
+                        float w2 = w2_row;
+                        uint8_t* dst = rgb + (y * w + min_x) * 3;
+                        for (int x = min_x; x <= max_x; ++x, dst += 3) {
+                            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                                if (alpha == 255u) {
+                                    dst[0] = r0;
+                                    dst[1] = g0;
+                                    dst[2] = b0;
+                                } else {
+                                    dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
+                                    dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
+                                    dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                                }
+                            }
+                            w0 += dy12;
+                            w1 += dy20;
+                            w2 += dy01;
                         }
+                        w0_row -= dx12;
+                        w1_row -= dx20;
+                        w2_row -= dx01;
+                    }
+                } else {
+                    const bool has_tex = (g_font_alpha && g_font_w > 0 && g_font_h > 0);
+                    const float fw = static_cast<float>(g_font_w);
+                    const float fh = static_cast<float>(g_font_h);
+                    for (int y = min_y; y <= max_y; ++y) {
+                        float w0 = w0_row;
+                        float w1 = w1_row;
+                        float w2 = w2_row;
+                        uint8_t* dst = rgb + (y * w + min_x) * 3;
+                        for (int x = min_x; x <= max_x; ++x, dst += 3) {
+                            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                                uint32_t alpha = a0;
+                                if (has_tex) {
+                                    const float l0 = w0 * inv_area;
+                                    const float l1 = w1 * inv_area;
+                                    const float l2 = w2 * inv_area;
+                                    const float u = l0 * p0->uv.x + l1 * p1->uv.x + l2 * p2->uv.x;
+                                    const float v = l0 * p0->uv.y + l1 * p1->uv.y + l2 * p2->uv.y;
+                                    const int tx = std::clamp(static_cast<int>(u * fw), 0, g_font_w - 1);
+                                    const int ty = std::clamp(static_cast<int>(v * fh), 0, g_font_h - 1);
+                                    alpha = (alpha * g_font_alpha[ty * g_font_w + tx] + 127u) / 255u;
+                                }
+                                if (alpha == 255u) {
+                                    dst[0] = r0;
+                                    dst[1] = g0;
+                                    dst[2] = b0;
+                                } else if (alpha > 0u) {
+                                    const uint32_t ia = 255u - alpha;
+                                    dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
+                                    dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
+                                    dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                                }
+                            }
+                            w0 += dy12;
+                            w1 += dy20;
+                            w2 += dy01;
+                        }
+                        w0_row -= dx12;
+                        w1_row -= dx20;
+                        w2_row -= dx01;
                     }
                 }
             }
@@ -828,16 +882,18 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
     }
 }
 
-void applyCompactCetTheme() {
+void applyCompactCetTheme(float scale = 1.0f) {
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding    = 6.0f;
-    st.ChildRounding     = 4.0f;
-    st.FrameRounding     = 4.0f;
-    st.GrabRounding      = 4.0f;
-    st.WindowPadding     = ImVec2(10.0f, 10.0f);
-    st.FramePadding      = ImVec2(8.0f, 5.0f);
-    st.ItemSpacing       = ImVec2(8.0f, 7.0f);
+    st.WindowRounding    = 6.0f * scale;
+    st.ChildRounding     = 4.0f * scale;
+    st.FrameRounding     = 4.0f * scale;
+    st.GrabRounding      = 4.0f * scale;
+    st.WindowPadding     = ImVec2(10.0f * scale, 10.0f * scale);
+    st.FramePadding      = ImVec2(8.0f * scale, 5.0f * scale);
+    st.ItemSpacing       = ImVec2(8.0f * scale, 7.0f * scale);
+    st.ScrollbarSize     = 14.0f * scale;
+    st.GrabMinSize       = 12.0f * scale;
     st.WindowBorderSize  = 1.0f;
     st.ChildBorderSize   = 1.0f;
 
@@ -858,6 +914,22 @@ void applyCompactCetTheme() {
     c[ImGuiCol_HeaderHovered]    = ImVec4(0.23f, 0.38f, 0.60f, 1.00f);
     c[ImGuiCol_HeaderActive]     = ImVec4(0.28f, 0.46f, 0.72f, 1.00f);
     c[ImGuiCol_NavCursor]        = ImVec4(0.22f, 0.80f, 0.48f, 1.00f);
+}
+
+void syncUiScaleIfNeeded() {
+    if (!g_inited || g_applied_scale_pct == g_ui_scale_pct)
+        return;
+    g_applied_scale_pct = g_ui_scale_pct;
+    const float scale = static_cast<float>(g_ui_scale_pct) * 0.01f;
+    applyCompactCetTheme(scale);
+    ImGuiIO& io = ImGui::GetIO();
+    if (g_font_large && g_ui_scale_pct >= 135) {
+        io.FontDefault     = g_font_large;
+        io.FontGlobalScale = scale * (20.0f / 32.0f);
+    } else {
+        io.FontDefault     = g_font_regular;
+        io.FontGlobalScale = scale;
+    }
 }
 
 } // namespace
@@ -881,24 +953,31 @@ bool hostInit(const HostCallbacks& cbs) {
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
     io.FontGlobalScale = 1.0f;
 
-    applyCompactCetTheme();
+    applyCompactCetTheme(1.0f);
 
-    // Load native crisp 20px Karla-Regular TrueType font (no upscaling blur!).
+    // Load native crisp Karla-Regular TTF at 20px (normal) and 32px (large/4K)
+    // so resizing/scaling the ImGui overlay stays sharp without blurry upscaling.
     ImFontConfig fcfg{};
     fcfg.FontDataOwnedByAtlas = false;
     fcfg.OversampleH = 2;
     fcfg.OversampleV = 2;
-    if (!io.Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(kKarlaRegularTtf),
-                                        static_cast<int>(sizeof(kKarlaRegularTtf)),
-                                        20.0f, &fcfg)) {
-        io.Fonts->AddFontDefault();
+    g_font_regular = io.Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(kKarlaRegularTtf),
+                                                    static_cast<int>(sizeof(kKarlaRegularTtf)),
+                                                    20.0f, &fcfg);
+    g_font_large   = io.Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(kKarlaRegularTtf),
+                                                    static_cast<int>(sizeof(kKarlaRegularTtf)),
+                                                    32.0f, &fcfg);
+    if (!g_font_regular) {
+        g_font_regular = io.Fonts->AddFontDefault();
+        g_font_large   = g_font_regular;
     }
+    io.FontDefault = g_font_regular;
     io.Fonts->GetTexDataAsAlpha8(&g_font_alpha, &g_font_w, &g_font_h);
     io.Fonts->SetTexID(static_cast<ImTextureID>(1));
 
     g_inited = true;
 
-    // Load persisted overlay UX preferences (hotkey combo & layout).
+    // Load persisted overlay UX preferences (hotkey combo, layout, size & UI scale).
     {
         int32_t saved_combo = static_cast<int32_t>(kDefaultToggleCombo);
         cfgGetInt("overlay", "key_combo", saved_combo, &saved_combo);
@@ -910,6 +989,24 @@ bool hostInit(const HostCallbacks& cbs) {
         g_hub_layout = (saved_layout == static_cast<int32_t>(HubLayout::TeslaDrawer))
                            ? HubLayout::TeslaDrawer
                            : HubLayout::CetTwoPane;
+
+        int32_t sw = kHubW, sh = kHubH;
+        cfgGetInt("overlay", "hub_w", kHubW, &sw);
+        cfgGetInt("overlay", "hub_h", kHubH, &sh);
+        g_hub_w = std::clamp(static_cast<int>(sw), kHubMinW, kHubMaxW);
+        g_hub_h = std::clamp(static_cast<int>(sh), kHubMinH, kHubMaxH);
+
+        int32_t dw = kDrawerW, dh = kDrawerH;
+        cfgGetInt("overlay", "drawer_w", kDrawerW, &dw);
+        cfgGetInt("overlay", "drawer_h", kDrawerH, &dh);
+        g_drawer_w = std::clamp(static_cast<int>(dw), kDrawerMinW, kDrawerMaxW);
+        g_drawer_h = std::clamp(static_cast<int>(dh), kDrawerMinH, kDrawerMaxH);
+
+        int32_t sc = 100;
+        cfgGetInt("overlay", "ui_scale", 100, &sc);
+        g_ui_scale_pct = std::clamp(static_cast<int>(sc), kUiScaleMin, kUiScaleMax);
+        g_applied_scale_pct = 0;
+        syncUiScaleIfNeeded();
     }
     g_drawer_in_module = false;
     g_rebind_state = 0;
@@ -942,10 +1039,18 @@ void hostShutdown() {
         ImGui::DestroyContext();
     g_font_alpha = nullptr;
     g_font_w = g_font_h = 0;
+    g_font_regular = nullptr;
+    g_font_large = nullptr;
     g_inited = false;
     g_overlay_open = false;
     g_toggle_combo = kDefaultToggleCombo;
     g_hub_layout = HubLayout::CetTwoPane;
+    g_hub_w = kHubW;
+    g_hub_h = kHubH;
+    g_drawer_w = kDrawerW;
+    g_drawer_h = kDrawerH;
+    g_ui_scale_pct = 100;
+    g_applied_scale_pct = 0;
     g_drawer_in_module = false;
     g_rebind_state = 0;
     g_rebind_peak = 0;
@@ -1196,6 +1301,59 @@ void hostSetLayout(HubLayout layout) {
     cfgSetInt("overlay", "layout", static_cast<int32_t>(layout));
 }
 
+void hostGetHubSize(int* out_w, int* out_h) {
+    if (g_hub_layout == HubLayout::TeslaDrawer) {
+        if (out_w) *out_w = g_drawer_w;
+        if (out_h) *out_h = g_drawer_h;
+    } else {
+        if (out_w) *out_w = g_hub_w;
+        if (out_h) *out_h = g_hub_h;
+    }
+}
+
+void hostSetHubSize(int w, int h) {
+    if (g_hub_layout == HubLayout::TeslaDrawer) {
+        g_drawer_w = std::clamp(w, kDrawerMinW, kDrawerMaxW);
+        g_drawer_h = std::clamp(h, kDrawerMinH, kDrawerMaxH);
+        cfgSetInt("overlay", "drawer_w", g_drawer_w);
+        cfgSetInt("overlay", "drawer_h", g_drawer_h);
+    } else {
+        g_hub_w = std::clamp(w, kHubMinW, kHubMaxW);
+        g_hub_h = std::clamp(h, kHubMinH, kHubMaxH);
+        cfgSetInt("overlay", "hub_w", g_hub_w);
+        cfgSetInt("overlay", "hub_h", g_hub_h);
+    }
+}
+
+int hostGetUiScalePercent() { return g_ui_scale_pct; }
+
+void hostSetUiScalePercent(int pct) {
+    g_ui_scale_pct = std::clamp(pct, kUiScaleMin, kUiScaleMax);
+    cfgSetInt("overlay", "ui_scale", g_ui_scale_pct);
+}
+
+void hostApplySizePreset(int preset_idx) {
+    struct SizePreset { int hw; int hh; int dw; int dh; int scale; };
+    static constexpr SizePreset kPresets[4] = {
+        {  620, 440, 380,  600, 100 }, // Small (Compact)
+        {  820, 580, 480,  740, 125 }, // Medium
+        { 1020, 720, 580,  860, 150 }, // Large
+        { 1240, 880, 720, 1000, 175 }, // XL (Docked / 4K)
+    };
+    const int idx = std::clamp(preset_idx, 0, 3);
+    const auto& p = kPresets[idx];
+    g_hub_w = p.hw;
+    g_hub_h = p.hh;
+    g_drawer_w = p.dw;
+    g_drawer_h = p.dh;
+    g_ui_scale_pct = p.scale;
+    cfgSetInt("overlay", "hub_w", g_hub_w);
+    cfgSetInt("overlay", "hub_h", g_hub_h);
+    cfgSetInt("overlay", "drawer_w", g_drawer_w);
+    cfgSetInt("overlay", "drawer_h", g_drawer_h);
+    cfgSetInt("overlay", "ui_scale", g_ui_scale_pct);
+}
+
 int hostListEntries(HostEntrySummary* out, int max_out) {
     if (!out || max_out <= 0) return 0;
     int order[OUNCE_OVERLAY_MAX_ENTRIES];
@@ -1258,9 +1416,25 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     if (!g_inited || !g_overlay_open || !out_rgb)
         return false;
 
+    syncUiScaleIfNeeded();
+
     const bool is_drawer = (g_hub_layout == HubLayout::TeslaDrawer);
-    const int render_w = is_drawer ? kDrawerW : kHubW;
-    const int render_h = is_drawer ? kDrawerH : kHubH;
+    int render_w = is_drawer ? g_drawer_w : g_hub_w;
+    int render_h = is_drawer ? g_drawer_h : g_hub_h;
+
+    // Auto-clamp to active swapchain so XL presets never fail to draw on 720p/1080p screens.
+    if (g_frame_info.swapchain_width >= 320u && g_frame_info.swapchain_height >= 240u) {
+        const int max_fit_w = static_cast<int>(g_frame_info.swapchain_width)  - 64;
+        const int max_fit_h = static_cast<int>(g_frame_info.swapchain_height) - 64;
+        if (render_w > max_fit_w) render_w = std::max(240, max_fit_w);
+        if (render_h > max_fit_h) render_h = std::max(200, max_fit_h);
+    }
+    const int max_w = is_drawer ? kDrawerMaxW : kHubMaxW;
+    const int max_h = is_drawer ? kDrawerMaxH : kHubMaxH;
+    render_w = std::clamp(render_w, 240, max_w);
+    render_h = std::clamp(render_h, 200, max_h);
+
+    const float ui_scale = static_cast<float>(g_ui_scale_pct) * 0.01f;
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(render_w), static_cast<float>(render_h));
@@ -1303,8 +1477,8 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     const int n_menu = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
     ensureValidSelection();
 
-    const float footer_h = 30.0f;
-    const float body_h   = ImGui::GetContentRegionAvail().y - footer_h;
+    const float footer_h = 30.0f * ui_scale;
+    const float body_h   = std::max(60.0f, ImGui::GetContentRegionAvail().y - footer_h);
 
     if (is_drawer) {
         // Tesla-style compact left-edge vertical drawer with root list -> module drill-in.
@@ -1357,7 +1531,8 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
         }
     } else {
         // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
-        ImGui::BeginChild("##EntriesSidebar", ImVec2(178.0f, body_h), ImGuiChildFlags_Borders);
+        const float sidebar_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
+        ImGui::BeginChild("##EntriesSidebar", ImVec2(sidebar_w, body_h), ImGuiChildFlags_Borders);
         ImGui::TextDisabled("MODULES (%d)", n_menu);
         ImGui::Separator();
         for (int i = 0; i < n_menu; ++i) {

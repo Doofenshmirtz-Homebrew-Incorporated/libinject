@@ -17,18 +17,24 @@ namespace {
 
 constexpr int kMargin = 32;
 
-// Pool layout (total = 3136 KiB <= 3584 KiB = 3.5 MiB):
-//   [0..2)  HUD staging slots:  2 *  480 KiB =  960 KiB (360*340*4 =   489,600 B)
-//   [2..4)  Base Hub slots:     2 * 1072 KiB = 2144 KiB (620*440*4 = 1,091,200 B)
+// Pool layout (total = 9520 KiB = 9.30 MiB, 4 KiB-aligned):
+//   [0..2)  HUD staging slots:  2 *  480 KiB =  960 KiB (360*340*4   =   489,600 B)
+//   [2..4)  Base Hub slots:     2 * 4264 KiB = 8528 KiB (1240*880*4  = 4,364,800 B)
 //   [4..6)  Command memory:     2 *   16 KiB =   32 KiB
 // Note: For 8-Bpp HDR formats (RGBA16F / RGBX16F), HUD and Hub are blitted in
 // two horizontal strips (each half height) so they fit cleanly in the exact
 // same staging slots with zero extra memory!
 constexpr size_t kHudSlotBytes = 480 * 1024;
-constexpr size_t kHubSlotBytes = 1072 * 1024;
+constexpr size_t kHubSlotBytes = 4264 * 1024;
 constexpr size_t kCmdBytes     = 16 * 1024;
-constexpr size_t kPoolBytes    = 3584 * 1024;
+constexpr size_t kPoolBytes    = 2 * kHudSlotBytes + 2 * kHubSlotBytes + 2 * kCmdBytes;
 constexpr size_t kCtrlBytes    = 8 * 1024;
+static_assert(kHudSlotBytes >= static_cast<size_t>(ounce_overlay::kHudMaxW) *
+                               static_cast<size_t>(ounce_overlay::kHudMaxH) * 4u,
+              "HUD staging slot too small");
+static_assert(kHubSlotBytes >= static_cast<size_t>(ounce_overlay::kHubMaxPixels) * 4u,
+              "Hub staging slot too small for kHubMaxW x kHubMaxH");
+static_assert((kPoolBytes % 4096u) == 0u, "NVN memory pool must be 4 KiB-aligned");
 
 // NVN1 C ABI types and constants.
 using NVNboolean       = uint8_t;
@@ -110,7 +116,7 @@ NVNbufferAddress      g_pool_gpu_addr = 0;
 uint64_t              g_present_idx = 0;
 
 uint8_t g_hud_rgb[ounce_overlay::kHudMaxW * ounce_overlay::kHudMaxH * 3];
-uint8_t g_hub_rgb[ounce_overlay::kHubW * ounce_overlay::kHubH * 3];
+uint8_t g_hub_rgb[ounce_overlay::kHubMaxPixels * 3];
 
 // Track up to 8 builders/windows/queues and up to 8 swapchain textures each.
 constexpr int kMaxTracked = 8;

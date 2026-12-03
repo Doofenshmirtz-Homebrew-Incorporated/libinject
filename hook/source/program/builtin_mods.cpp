@@ -249,6 +249,40 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
     if (api->ui.combo("Layout", &layout_idx, kLayouts, 2))
         hostSetLayout(layout_idx == 1 ? HubLayout::TeslaDrawer : HubLayout::CetTwoPane);
 
+    // Resizable ImGui window dimensions & crisp font/UI scale.
+    int cur_w = kHubW, cur_h = kHubH;
+    hostGetHubSize(&cur_w, &cur_h);
+    int cur_scale = hostGetUiScalePercent();
+    const bool is_drawer = (hostGetLayout() == HubLayout::TeslaDrawer);
+    const int min_w = is_drawer ? kDrawerMinW : kHubMinW;
+    const int max_w = is_drawer ? kDrawerMaxW : kHubMaxW;
+    const int min_h = is_drawer ? kDrawerMinH : kHubMinH;
+    const int max_h = is_drawer ? kDrawerMaxH : kHubMaxH;
+
+    api->ui.text("Window Size: %dx%d  (Scale %d%%)", cur_w, cur_h, cur_scale);
+    if (api->ui.small_button("Small"))
+        hostApplySizePreset(0);
+    api->ui.same_line(0.0f, 6.0f);
+    if (api->ui.small_button("Medium"))
+        hostApplySizePreset(1);
+    api->ui.same_line(0.0f, 6.0f);
+    if (api->ui.small_button("Large"))
+        hostApplySizePreset(2);
+    api->ui.same_line(0.0f, 6.0f);
+    if (api->ui.small_button("XL"))
+        hostApplySizePreset(3);
+
+    bool size_changed = false;
+    if (api->ui.slider_int("Width", &cur_w, min_w, max_w))
+        size_changed = true;
+    if (api->ui.slider_int("Height", &cur_h, min_h, max_h))
+        size_changed = true;
+    if (size_changed)
+        hostSetHubSize(cur_w, cur_h);
+    if (api->ui.slider_int("UI Scale (%)", &cur_scale, kUiScaleMin, kUiScaleMax))
+        hostSetUiScalePercent(cur_scale);
+    api->ui.separator();
+
     // Configurable hotkey combo + Tesla-style presets + live recorder.
     char combo_str[48];
     hostFormatCombo(hostGetToggleCombo(), combo_str, sizeof(combo_str));
