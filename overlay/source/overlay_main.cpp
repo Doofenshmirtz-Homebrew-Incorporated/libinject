@@ -1,50 +1,57 @@
 // SPDX-License-Identifier: MIT
-// Switch 2 MangoHud drako3d (GA10F) overlay & manager NRO.
+// libinject Overlay Manager NRO (Switch 2 drako3d + Dear ImGui).
+//
+// General overlay manager — completely independent of MangoHud:
+//   - Panel 0 (Left): Installed overlay modules in sdmc:/kaihen/modules/
+//                     (*.nso = ENABLED, *.nso.disabled = DISABLED, A to toggle)
+//   - Panel 1 (Right-Top): LayeredFS auto-inject (kaihen.ini [modules]) &
+//                          optional helper plugin toggles
+//   - Panel 2 (Right-Bottom): Per-game manual subsdk9 hook manager
 #include "../../common/mangohud_ipc.h"
-#include "../../core/include/mangohud_config.hpp"
-#include "../../core/include/mangohud_hud.hpp"
-#include "../../core/include/mangohud_stats.hpp"
 #include "drako_imgui.hpp"
 #include "game_picker.hpp"
-#include "telemetry.hpp"
-
 #include "imgui.h"
+
 #include <kaihen.h>
+#include <kaihen/plugin.h>
 #include <kaihen/plugin_settings.h>
 #include <switch.h>
-#include <sys/stat.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
 
 extern "C" {
-    extern const uint8_t g_embedded_vsh_dksh[];
-    extern const uint8_t g_embedded_vsh_dksh_end[];
-    extern const uint8_t g_embedded_fsh_dksh[];
-    extern const uint8_t g_embedded_fsh_dksh_end[];
+extern const uint8_t g_embedded_vsh_dksh[];
+extern const uint8_t g_embedded_vsh_dksh_end[];
+extern const uint8_t g_embedded_fsh_dksh[];
+extern const uint8_t g_embedded_fsh_dksh_end[];
+extern const uint8_t g_embedded_subsdk9[];
+extern const uint8_t g_embedded_subsdk9_end[];
 }
 
 namespace {
 
 constexpr uint32_t kWidth  = 1280;
 constexpr uint32_t kHeight = 720;
-constexpr const char* kPluginCfgPath = "sdmc:/kaihen/mangohud-plugin.cfg";
 
-void traceStep(const char* step) {
-    std::FILE* f = std::fopen("sdmc:/kaihen/logs/mangohud-overlay.log", "a");
-    if (f) {
-        std::fputs(step, f);
-        std::fputc('\n', f);
-        std::fclose(f);
-    }
-}
+constexpr const char* kModulesDir     = "sdmc:/kaihen/modules";
+constexpr const char* kKaihenIniPath  = "sdmc:/kaihen/config/kaihen.ini";
+constexpr const char* kPluginCfgPath  = "sdmc:/kaihen/mangohud-plugin.cfg";
+constexpr const char* kSubsdkPrimary  = "sdmc:/kaihen/libinject/subsdk9";
+constexpr const char* kSubsdkLegacy   = "sdmc:/kaihen/mangohud/subsdk9";
 
 bool connectPlugin(Service* out_plugin) {
     Service ro{};
     if (R_FAILED(kaihenGetRoSession(&ro)))
         return false;
+
     Service hen{};
     Result rc = kaihenOpenHomebrewSession(&ro, &hen);
+    serviceClose(&ro);
     if (R_FAILED(rc))
         return false;
 
@@ -55,160 +62,488 @@ bool connectPlugin(Service* out_plugin) {
     return R_SUCCEEDED(rc);
 }
 
-struct PluginPanelState {
-    static constexpr int kMaxSettings = 8;
-    KaihenPluginSetting items[kMaxSettings] = {
-        { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "telemetry",  "Hardware Telemetry",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "logging",    "Write Plugin Log",          KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
-    };
-    int count = 4;
-    int plugin_count = 4;
-    int selected = 0;
-    bool live = false;
-    bool has_lfs = false;
-    uint32_t lfs_mask = 0;
-    char status[128] = {};
+bool writeBytesToFile(const char* path, const uint8_t* data, size_t size) {
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const size_t n = std::fwrite(data, 1, size, f);
+    std::fclose(f);
+    return n == size;
+}
 
-    void loadFromFile() {
-        std::FILE* f = std::fopen(kPluginCfgPath, "r");
-        if (!f) return;
-        char line[128];
-        while (std::fgets(line, sizeof(line), f)) {
-            char* eq = std::strchr(line, '=');
-            if (!eq) continue;
-            *eq = '\0';
-            const u8 val = static_cast<u8>(std::strtoul(eq + 1, nullptr, 10) ? 1 : 0);
-            for (int i = 0; i < count; ++i) {
-                if (std::strcmp(line, items[i].key) == 0)
-                    items[i].value = val;
+bool syncRuntimeSubsdk9() {
+    mkdir("sdmc:/kaihen", 0777);
+    mkdir("sdmc:/kaihen/libinject", 0777);
+    mkdir("sdmc:/kaihen/mangohud", 0777);
+    const size_t sz = static_cast<size_t>(g_embedded_subsdk9_end - g_embedded_subsdk9);
+    const bool ok1 = writeBytesToFile(kSubsdkPrimary, g_embedded_subsdk9, sz);
+    const bool ok2 = writeBytesToFile(kSubsdkLegacy,  g_embedded_subsdk9, sz);
+    return ok1 || ok2;
+}
+
+// --- Standalone kaihen.ini [modules] reader/writer (works even with zero plugins) ---
+
+bool parseBoolToken(const char* s) {
+    while (*s == ' ' || *s == '\t') ++s;
+    return std::strncmp(s, "1", 1) == 0 || std::strncmp(s, "true", 4) == 0;
+}
+
+uint32_t readKaihenIniModulesLocal() {
+    uint32_t mask = 0;
+    std::FILE* f = std::fopen(kKaihenIniPath, "r");
+    if (!f) return 0;
+    char line[256];
+    bool in_modules = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        char* s = line;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        if (*s == '[') {
+            char* rb = std::strchr(s, ']');
+            if (rb) {
+                *rb = '\0';
+                in_modules = (std::strcmp(s + 1, "modules") == 0);
+            }
+        } else if (in_modules && *s != '\0' && *s != ';' && *s != '#') {
+            char* eq = std::strchr(s, '=');
+            if (eq) {
+                char* ke = eq;
+                while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                *ke = '\0';
+                const bool val = parseBoolToken(eq + 1);
+                if (std::strcmp(s, "attach") == 0) {
+                    if (val) mask |= MANGOHUD_LFS_MOD_ATTACH;
+                    else     mask &= ~MANGOHUD_LFS_MOD_ATTACH;
+                } else if (std::strcmp(s, "libinject") == 0) {
+                    if (val) mask |= MANGOHUD_LFS_MOD_LIBINJECT;
+                    else     mask &= ~MANGOHUD_LFS_MOD_LIBINJECT;
+                } else if (std::strcmp(s, "dropin") == 0) {
+                    if (val) mask |= MANGOHUD_LFS_MOD_DROPIN;
+                    else     mask &= ~MANGOHUD_LFS_MOD_DROPIN;
+                }
             }
         }
+    }
+    std::fclose(f);
+    return mask;
+}
+
+bool writeKaihenIniModulesLocal(uint32_t mask) {
+    mkdir("sdmc:/kaihen", 0777);
+    mkdir("sdmc:/kaihen/config", 0777);
+
+    static char inbuf[8192];
+    static char outbuf[8448];
+    size_t in_len = 0;
+    if (std::FILE* f = std::fopen(kKaihenIniPath, "rb")) {
+        in_len = std::fread(inbuf, 1, sizeof(inbuf) - 1, f);
         std::fclose(f);
+    }
+    inbuf[in_len] = '\0';
+
+    size_t out_len = 0;
+    auto appendStr = [&](const char* str) {
+        const size_t n = std::strlen(str);
+        if (out_len + n < sizeof(outbuf) - 1) {
+            std::memcpy(outbuf + out_len, str, n);
+            out_len += n;
+        }
+    };
+    auto appendMissing = [&](bool w_att, bool w_lib, bool w_drop) {
+        char tmp[64];
+        if (!w_att) {
+            std::snprintf(tmp, sizeof(tmp), "attach = %u\n", (mask & MANGOHUD_LFS_MOD_ATTACH) ? 1u : 0u);
+            appendStr(tmp);
+        }
+        if (!w_lib) {
+            std::snprintf(tmp, sizeof(tmp), "libinject = %u\n", (mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1u : 0u);
+            appendStr(tmp);
+        }
+        if (!w_drop) {
+            std::snprintf(tmp, sizeof(tmp), "dropin = %u\n", (mask & MANGOHUD_LFS_MOD_DROPIN) ? 1u : 0u);
+            appendStr(tmp);
+        }
+    };
+
+    bool saw_modules = false, in_modules = false;
+    bool w_att = false, w_lib = false, w_drop = false;
+
+    char* p = inbuf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t llen = std::strlen(p);
+        while (llen > 0 && p[llen - 1] == '\r') p[--llen] = '\0';
+
+        char* s = p;
+        while (*s == ' ' || *s == '\t') ++s;
+
+        if (*s == '[') {
+            if (in_modules) {
+                appendMissing(w_att, w_lib, w_drop);
+                w_att = w_lib = w_drop = true;
+                in_modules = false;
+            }
+            const char* rb = std::strchr(s, ']');
+            if (rb && static_cast<size_t>(rb - (s + 1)) == 7 &&
+                std::memcmp(s + 1, "modules", 7) == 0) {
+                saw_modules = true;
+                in_modules = true;
+            }
+            appendStr(p);
+            appendStr("\n");
+        } else if (in_modules && *s != '\0' && *s != ';' && *s != '#') {
+            const char* eq = std::strchr(s, '=');
+            bool replaced = false;
+            if (eq) {
+                const char* ke = eq;
+                while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                const size_t klen = static_cast<size_t>(ke - s);
+                char tmp[64];
+                if (klen == 6 && std::memcmp(s, "attach", 6) == 0) {
+                    if (!w_att) {
+                        std::snprintf(tmp, sizeof(tmp), "attach = %u\n", (mask & MANGOHUD_LFS_MOD_ATTACH) ? 1u : 0u);
+                        appendStr(tmp);
+                        w_att = true;
+                    }
+                    replaced = true;
+                } else if (klen == 9 && std::memcmp(s, "libinject", 9) == 0) {
+                    if (!w_lib) {
+                        std::snprintf(tmp, sizeof(tmp), "libinject = %u\n", (mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1u : 0u);
+                        appendStr(tmp);
+                        w_lib = true;
+                    }
+                    replaced = true;
+                } else if (klen == 6 && std::memcmp(s, "dropin", 6) == 0) {
+                    if (!w_drop) {
+                        std::snprintf(tmp, sizeof(tmp), "dropin = %u\n", (mask & MANGOHUD_LFS_MOD_DROPIN) ? 1u : 0u);
+                        appendStr(tmp);
+                        w_drop = true;
+                    }
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                appendStr(p);
+                appendStr("\n");
+            }
+        } else {
+            appendStr(p);
+            appendStr("\n");
+        }
+        if (!nl) break;
+        p = nl + 1;
     }
 
-    void saveToFile() const {
-        std::FILE* f = std::fopen(kPluginCfgPath, "w");
-        if (!f) return;
-        for (int i = 0; i < count; ++i)
-            std::fprintf(f, "%s=%u\n", items[i].key, static_cast<unsigned>(items[i].value));
-        std::fclose(f);
+    if (in_modules) {
+        appendMissing(w_att, w_lib, w_drop);
+    } else if (!saw_modules) {
+        if (out_len > 0 && outbuf[out_len - 1] != '\n')
+            appendStr("\n");
+        appendStr("[modules]\n");
+        appendMissing(false, false, false);
     }
+
+    std::FILE* wf = std::fopen(kKaihenIniPath, "wb");
+    if (!wf) return false;
+    const size_t n = std::fwrite(outbuf, 1, out_len, wf);
+    std::fclose(wf);
+    return n == out_len;
+}
+
+// --- Panel 0: Installed Overlays Manager (sdmc:/kaihen/modules/) ---
+
+struct OverlayModuleItem {
+    char     display_name[96] = {};
+    char     filename[128]    = {};
+    uint64_t size_bytes       = 0;
+    bool     enabled          = false;
+};
+
+struct OverlayModulesPanel {
+    static constexpr int kMaxItems = 64;
+    OverlayModuleItem items[kMaxItems]{};
+    int  count = 0;
+    int  enabled_count = 0;
+    int  selected = 0;
+    char status[160] = "Press A to enable/disable an overlay module.";
+
+    static bool endsWithCaseInsensitive(const char* str, const char* suffix) {
+        const size_t sl = std::strlen(str);
+        const size_t xl = std::strlen(suffix);
+        if (sl < xl) return false;
+        for (size_t i = 0; i < xl; ++i) {
+            char a = str[sl - xl + i];
+            char b = suffix[i];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    }
+
+    void refresh() {
+        mkdir("sdmc:/kaihen", 0777);
+        mkdir(kModulesDir, 0777);
+
+        count = 0;
+        enabled_count = 0;
+        DIR* dir = opendir(kModulesDir);
+        if (!dir) {
+            std::snprintf(status, sizeof(status), "Could not open %s", kModulesDir);
+            return;
+        }
+        while (struct dirent* ent = readdir(dir)) {
+            const char* name = ent->d_name;
+            if (!name || name[0] == '.') continue;
+            const bool is_enabled  = endsWithCaseInsensitive(name, ".nso");
+            const bool is_disabled = endsWithCaseInsensitive(name, ".nso.disabled");
+            if (!is_enabled && !is_disabled) continue;
+            if (count >= kMaxItems) break;
+
+            OverlayModuleItem& it = items[count++];
+            it = {};
+            std::snprintf(it.filename, sizeof(it.filename), "%s", name);
+            it.enabled = is_enabled;
+
+            const size_t strip_len = is_enabled ? 4u : 13u;
+            const size_t base_len = std::strlen(name) > strip_len ? (std::strlen(name) - strip_len) : 0u;
+            const size_t copy_len = base_len < sizeof(it.display_name) - 1 ? base_len : sizeof(it.display_name) - 1;
+            std::memcpy(it.display_name, name, copy_len);
+            it.display_name[copy_len] = '\0';
+
+            char full[300];
+            std::snprintf(full, sizeof(full), "%s/%s", kModulesDir, name);
+            struct stat st{};
+            if (stat(full, &st) == 0 && st.st_size > 0)
+                it.size_bytes = static_cast<uint64_t>(st.st_size);
+            if (it.enabled)
+                ++enabled_count;
+        }
+        closedir(dir);
+
+        // Sort enabled first, then alphabetical.
+        std::sort(items, items + count, [](const OverlayModuleItem& a, const OverlayModuleItem& b) {
+            if (a.enabled != b.enabled) return a.enabled > b.enabled;
+            return std::strcmp(a.display_name, b.display_name) < 0;
+        });
+
+        if (selected >= count) selected = count > 0 ? count - 1 : 0;
+        std::snprintf(status, sizeof(status),
+                      "Found %d overlay(s) in %s (%d enabled).",
+                      count, kModulesDir, enabled_count);
+    }
+
+    void moveSelection(int delta) {
+        if (count <= 0) return;
+        selected = (selected + count + delta) % count;
+    }
+
+    void toggleSelected() {
+        if (count <= 0 || selected < 0 || selected >= count) return;
+        OverlayModuleItem& it = items[selected];
+        char old_path[300], new_path[300];
+        std::snprintf(old_path, sizeof(old_path), "%s/%s", kModulesDir, it.filename);
+        if (it.enabled) {
+            std::snprintf(new_path, sizeof(new_path), "%s/%s.nso.disabled", kModulesDir, it.display_name);
+        } else {
+            std::snprintf(new_path, sizeof(new_path), "%s/%s.nso", kModulesDir, it.display_name);
+        }
+        if (std::rename(old_path, new_path) == 0) {
+            const bool next_en = !it.enabled;
+            char saved_name[96];
+            std::snprintf(saved_name, sizeof(saved_name), "%s", it.display_name);
+            refresh();
+            for (int i = 0; i < count; ++i) {
+                if (std::strcmp(items[i].display_name, saved_name) == 0) {
+                    selected = i;
+                    break;
+                }
+            }
+            std::snprintf(status, sizeof(status), "%s -> %s (takes effect on next game launch)",
+                          saved_name, next_en ? "ENABLED" : "DISABLED");
+        } else {
+            std::snprintf(status, sizeof(status), "Failed to rename %s", it.filename);
+        }
+    }
+
+    void renderUi(float x, float y, float w, float h, bool focused) const {
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
+
+        const char* title = focused
+            ? "Installed Overlays [ACTIVE] (sdmc:/kaihen/modules/)###Overlays"
+            : "Installed Overlays (sdmc:/kaihen/modules/)###Overlays";
+        if (ImGui::Begin(title, nullptr,
+                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse)) {
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f),
+                               "%d Enabled   /   %d Total", enabled_count, count);
+            ImGui::TextWrapped("%s", status);
+            ImGui::Separator();
+
+            if (count == 0) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.30f, 1.0f),
+                                   "No overlay .nso modules found yet.");
+                ImGui::TextWrapped("Drop any libinject overlay .nso (such as mangohud.nso) "
+                                   "into sdmc:/kaihen/modules/ and press Y to refresh.");
+                ImGui::Spacing();
+                ImGui::TextDisabled("libinject works on its own even with 0 overlays: press "
+                                    "+&- in-game for Console, Inspector, and kaiHEN Plugins.");
+            } else if (ImGui::BeginChild("##OverlayList", ImVec2(0, 0), false)) {
+                for (int i = 0; i < count; ++i) {
+                    const OverlayModuleItem& it = items[i];
+                    const bool is_sel = focused && (i == selected);
+                    if (is_sel)
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.95f, 0.95f, 1.0f));
+                    else if (it.enabled)
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.92f, 0.50f, 1.0f));
+                    else
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.63f, 0.68f, 1.0f));
+
+                    char line[160];
+                    const float kib = static_cast<float>(it.size_bytes) / 1024.0f;
+                    std::snprintf(line, sizeof(line), "%s [%-8s]  %-24s  (%.1f KiB)",
+                                  is_sel ? ">" : " ",
+                                  it.enabled ? "ENABLED" : "DISABLED",
+                                  it.display_name,
+                                  kib);
+                    ImGui::Selectable(line, is_sel);
+                    if (is_sel) ImGui::SetScrollHereY(0.5f);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::EndChild();
+            }
+        }
+        ImGui::End();
+    }
+};
+
+// --- Panel 1: LayeredFS Auto-Inject & Optional Helper Plugin Settings ---
+
+struct RuntimeSettingsPanel {
+    static constexpr int kMaxSettings = 8;
+    KaihenPluginSetting items[kMaxSettings]{};
+    int      count = 0;
+    int      lfs_count = 3;
+    int      selected = 0;
+    bool     plugin_live = false;
+    uint32_t lfs_mask = 0;
+    char     status[128] = "Edits sdmc:/kaihen/config/kaihen.ini";
 
     void load(Service* plugin, bool has_plugin) {
-        live = false;
+        count = 0;
+        plugin_live = false;
+
+        // Always expose LayeredFS [modules] toggles first (works with or without plugin!).
+        if (has_plugin && R_SUCCEEDED(serviceDispatchOut(plugin, MangoHudCmd_LayeredFsGetModules, lfs_mask))) {
+            plugin_live = true;
+        } else {
+            lfs_mask = readKaihenIniModulesLocal();
+        }
+
+        items[count++] = { "_lfs_libinject", "LFS Auto-Inject libinject", KaihenPluginSetting_Bool,
+                           static_cast<u8>((lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+        items[count++] = { "_lfs_dropin",    "LFS /kaihen/modules/*.nso", KaihenPluginSetting_Bool,
+                           static_cast<u8>((lfs_mask & MANGOHUD_LFS_MOD_DROPIN) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+        items[count++] = { "_lfs_attach",    "LFS kaiHEN attach (NS2)",   KaihenPluginSetting_Bool,
+                           static_cast<u8>((lfs_mask & MANGOHUD_LFS_MOD_ATTACH) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+        lfs_count = count;
+
+        // Optional resident helper plugin toggles (telemetry / SD config persistence).
         if (has_plugin) {
             KaihenPluginSettingsInfo info{};
             if (R_SUCCEEDED(kaihenPluginSettingsGetInfo(plugin, &info)) &&
                 info.magic == KAIHEN_PLUGIN_SETTINGS_MAGIC && info.count > 0) {
-                int n = static_cast<int>(info.count);
-                if (n > kMaxSettings) n = kMaxSettings;
-                int got = 0;
-                for (int i = 0; i < n; ++i) {
+                plugin_live = true;
+                for (u32 i = 0; i < info.count && count < kMaxSettings; ++i) {
                     KaihenPluginSetting s{};
-                    if (R_SUCCEEDED(kaihenPluginSettingsGetSetting(plugin, static_cast<u32>(i), &s)))
-                        items[got++] = s;
-                }
-                if (got > 0) {
-                    plugin_count = got;
-                    count = got;
-                    live = true;
-                    uint32_t mask = 0;
-                    if (R_SUCCEEDED(serviceDispatchOut(plugin, MangoHudCmd_LayeredFsGetModules, mask)) &&
-                        count + 3 <= kMaxSettings) {
-                        has_lfs = true;
-                        lfs_mask = mask;
-                        items[count++] = { "_lfs_libinject", "LFS Auto-Inject libinject", KaihenPluginSetting_Bool,
-                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
-                        items[count++] = { "_lfs_dropin",    "LFS /kaihen/modules/*.nso", KaihenPluginSetting_Bool,
-                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_DROPIN) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
-                        items[count++] = { "_lfs_attach",    "LFS kaiHEN attach (NS2)",   KaihenPluginSetting_Bool,
-                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_ATTACH) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
-                    }
-                    std::snprintf(status, sizeof(status), "Connected to mangohud.nso (live)");
-                    return;
+                    if (R_SUCCEEDED(kaihenPluginSettingsGetSetting(plugin, i, &s)))
+                        items[count++] = s;
                 }
             }
         }
-        loadFromFile();
-        std::snprintf(status, sizeof(status), "Offline mode (edits %s)", kPluginCfgPath);
+
+        std::snprintf(status, sizeof(status),
+                      plugin_live ? "Helper plugin connected (live + kaihen.ini)"
+                                  : "Standalone mode (edits kaihen.ini directly)");
+        if (selected >= count) selected = count > 0 ? count - 1 : 0;
     }
 
-    void toggleIndex(int idx, Service* plugin, bool has_plugin) {
-        if (idx < 0 || idx >= count) return;
-        const u8 next_val = items[idx].value ? 0 : 1;
-        if (has_plugin && live && has_lfs && idx >= plugin_count) {
+    void toggleSelected(Service* plugin, bool has_plugin) {
+        if (selected < 0 || selected >= count) return;
+        const u8 next_val = items[selected].value ? 0 : 1;
+        if (selected < lfs_count) {
             uint32_t bit = 0;
-            if (std::strcmp(items[idx].key, "_lfs_libinject") == 0) bit = MANGOHUD_LFS_MOD_LIBINJECT;
-            else if (std::strcmp(items[idx].key, "_lfs_dropin") == 0) bit = MANGOHUD_LFS_MOD_DROPIN;
-            else if (std::strcmp(items[idx].key, "_lfs_attach") == 0) bit = MANGOHUD_LFS_MOD_ATTACH;
+            if (std::strcmp(items[selected].key, "_lfs_libinject") == 0) bit = MANGOHUD_LFS_MOD_LIBINJECT;
+            else if (std::strcmp(items[selected].key, "_lfs_dropin") == 0) bit = MANGOHUD_LFS_MOD_DROPIN;
+            else if (std::strcmp(items[selected].key, "_lfs_attach") == 0) bit = MANGOHUD_LFS_MOD_ATTACH;
             const uint32_t next_mask = next_val ? (lfs_mask | bit) : (lfs_mask & ~bit);
-            const Result rc = serviceDispatchIn(plugin, MangoHudCmd_LayeredFsSetModules, next_mask);
-            if (R_SUCCEEDED(rc)) {
+
+            bool ok = false;
+            if (has_plugin && plugin_live)
+                ok = R_SUCCEEDED(serviceDispatchIn(plugin, MangoHudCmd_LayeredFsSetModules, next_mask));
+            if (!ok)
+                ok = writeKaihenIniModulesLocal(next_mask);
+
+            if (ok) {
                 lfs_mask = next_mask;
-                items[idx].value = next_val;
-                std::snprintf(status, sizeof(status), "%s -> %s (kaihen.ini)",
-                              items[idx].label, next_val ? "ON" : "OFF");
+                items[selected].value = next_val;
+                std::snprintf(status, sizeof(status), "%s -> %s (reboot to apply)",
+                              items[selected].label, next_val ? "ON" : "OFF");
             } else {
-                std::snprintf(status, sizeof(status), "kaihen.ini save failed (0x%x)", rc);
+                std::snprintf(status, sizeof(status), "Failed to save %s", kKaihenIniPath);
             }
             return;
         }
-        if (has_plugin && live) {
+
+        if (has_plugin && plugin_live) {
             KaihenPluginSettingRequest req{};
-            std::strncpy(req.key, items[idx].key, sizeof(req.key) - 1);
+            std::strncpy(req.key, items[selected].key, sizeof(req.key) - 1);
             req.value = next_val;
             const Result rc = kaihenPluginSettingsSetSetting(plugin, &req);
             if (R_SUCCEEDED(rc)) {
-                items[idx].value = next_val;
+                items[selected].value = next_val;
                 std::snprintf(status, sizeof(status), "%s -> %s (saved)",
-                              items[idx].label, next_val ? "ON" : "OFF");
+                              items[selected].label, next_val ? "ON" : "OFF");
             } else {
-                std::snprintf(status, sizeof(status), "Set %s failed (0x%x)",
-                              items[idx].key, rc);
+                std::snprintf(status, sizeof(status), "Set %s failed (0x%x)", items[selected].key, rc);
             }
-        } else {
-            items[idx].value = next_val;
-            saveToFile();
-            std::snprintf(status, sizeof(status), "%s -> %s (saved to cfg)",
-                          items[idx].label, next_val ? "ON" : "OFF");
         }
     }
 
     void moveSelection(int delta) {
         if (count <= 0) return;
-        selected += delta;
-        if (selected < 0) selected = count - 1;
-        if (selected >= count) selected = 0;
+        selected = (selected + count + delta) % count;
     }
 
-    void renderUi(bool focused, float screen_w, float screen_h) const {
-        const float w = 440.0f;
-        const float h = has_lfs ? 280.0f : 220.0f;
-        ImGui::SetNextWindowPos(ImVec2(screen_w - w - 24.0f, screen_h - h - 24.0f), ImGuiCond_Always);
+    void renderUi(float x, float y, float w, float h, bool focused) const {
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(focused ? 0.90f : 0.72f);
+        ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
 
         const char* title = focused
-            ? "Plugin Settings [ACTIVE] (Left/Right: Switch, A: Toggle, X: Quick On/Off)"
-            : "Plugin Settings (Left/Right: Focus, X: Quick On/Off)";
-        ImGui::Begin(title, nullptr,
-                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-        ImGui::TextColored(live ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f) : ImVec4(0.95f, 0.80f, 0.30f, 1.0f),
-                           "%s", status);
-        ImGui::Separator();
+            ? "LayeredFS & Runtime Settings [ACTIVE]###RuntimeSettings"
+            : "LayeredFS & Runtime Settings###RuntimeSettings";
+        if (ImGui::Begin(title, nullptr,
+                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse)) {
+            ImGui::TextColored(plugin_live ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f)
+                                           : ImVec4(0.95f, 0.80f, 0.30f, 1.0f),
+                               "%s", status);
+            ImGui::Separator();
 
-        for (int i = 0; i < count; ++i) {
-            const bool is_sel = focused && (i == selected);
-            if (is_sel)
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.95f, 0.95f, 1.0f));
-            ImGui::Text("%s %-26s [%s]",
-                        is_sel ? ">" : " ",
-                        items[i].label,
-                        items[i].value ? "ON " : "OFF");
-            if (is_sel)
-                ImGui::PopStyleColor();
+            for (int i = 0; i < count; ++i) {
+                if (i == lfs_count)
+                    ImGui::Separator();
+                const bool is_sel = focused && (i == selected);
+                if (is_sel)
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.95f, 0.95f, 1.0f));
+                ImGui::Text("%s %-28s [%s]",
+                            is_sel ? ">" : " ",
+                            items[i].label,
+                            items[i].value ? "ON " : "OFF");
+                if (is_sel)
+                    ImGui::PopStyleColor();
+            }
         }
         ImGui::End();
     }
@@ -219,15 +554,15 @@ struct PluginPanelState {
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
+    (void)kPluginCfgPath;
 
     mkdir("sdmc:/kaihen", 0777);
     mkdir("sdmc:/kaihen/logs", 0777);
-    traceStep("1:main_start");
+    syncRuntimeSubsdk9();
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
-    traceStep("2:pad_ok");
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -235,106 +570,100 @@ int main(int argc, char* argv[]) {
     io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
     io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
-    traceStep("3:imgui_ok");
 
     mangohud::DrakoImguiRenderer renderer;
     const bool gfx_ok = renderer.initialize(
         nwindowGetDefault(), kWidth, kHeight,
         g_embedded_vsh_dksh, static_cast<uint32_t>(g_embedded_vsh_dksh_end - g_embedded_vsh_dksh),
         g_embedded_fsh_dksh, static_cast<uint32_t>(g_embedded_fsh_dksh_end - g_embedded_fsh_dksh));
-    traceStep(gfx_ok ? "4:drako_ok" : "4:drako_fail");
-
-    mangohud::HudState hud{};
-    mangohud::applyPreset(hud.config, 3);
-    mangohud::loadConfigFile(hud.config, "sdmc:/kaihen/mangohud.conf");
-    hud.last_frame.api    = MangoHudApi_Drako3d;
-    hud.last_frame.width  = kWidth;
-    hud.last_frame.height = kHeight;
 
     Service plugin{};
     const bool has_plugin = connectPlugin(&plugin);
-    traceStep(has_plugin ? "5:plugin_ok" : "5:plugin_none");
 
-    PluginPanelState plugin_panel;
-    plugin_panel.load(&plugin, has_plugin);
-
-    mangohud::TelemetrySampler local_tel;
-    if (!has_plugin)
-        local_tel.initialize();
-    traceStep("6:telemetry_ok");
-
+    OverlayModulesPanel  overlays_panel;
+    RuntimeSettingsPanel settings_panel;
     mangohud::GamePicker picker;
-    picker.refresh();
-    traceStep("7:picker_ok");
 
-    bool focus_plugin_panel = false;
+    overlays_panel.refresh();
+    settings_panel.load(&plugin, has_plugin);
+    picker.refresh();
+
+    // 0 = Overlays (/kaihen/modules), 1 = LayeredFS/Settings, 2 = Per-Game Hooks
+    int active_panel = 0;
+
     uint64_t prev_ticks = armGetSystemTick();
     const uint64_t freq = armGetSystemTickFreq();
-    uint32_t frame_num = 0;
 
     while (appletMainLoop()) {
         padUpdate(&pad);
         const u64 kDown = padGetButtonsDown(&pad);
-        const u64 kHeld = padGetButtons(&pad);
 
         if (kDown & HidNpadButton_Plus)
             break;
 
-        // L + R + DPad-Up cycles MangoHud presets (0..4)
-        if ((kHeld & HidNpadButton_L) && (kHeld & HidNpadButton_R) && (kDown & HidNpadButton_Up)) {
-            mangohud::applyPreset(hud.config, static_cast<uint8_t>((hud.config.preset + 1u) % 5u));
-        } else {
-            if (kDown & (HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_ZL))
-                focus_plugin_panel = !focus_plugin_panel;
-            if (kDown & HidNpadButton_X)
-                plugin_panel.toggleIndex(0, &plugin, has_plugin);
+        if (kDown & (HidNpadButton_Right | HidNpadButton_ZR))
+            active_panel = (active_panel + 1) % 3;
+        if (kDown & (HidNpadButton_Left | HidNpadButton_ZL))
+            active_panel = (active_panel + 2) % 3;
 
-            if (focus_plugin_panel) {
-                if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp))
-                    plugin_panel.moveSelection(-1);
-                if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown))
-                    plugin_panel.moveSelection(+1);
-                if (kDown & HidNpadButton_A)
-                    plugin_panel.toggleIndex(plugin_panel.selected, &plugin, has_plugin);
-            } else {
-                if (kDown & (HidNpadButton_Up | HidNpadButton_StickLUp))
-                    picker.moveSelection(-1);
-                if (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown))
-                    picker.moveSelection(+1);
-                if (kDown & HidNpadButton_A)
-                    picker.toggle(picker.selected());
-                if (kDown & HidNpadButton_Y)
-                    picker.refresh();
-            }
+        if (kDown & HidNpadButton_Y) {
+            syncRuntimeSubsdk9();
+            overlays_panel.refresh();
+            settings_panel.load(&plugin, has_plugin);
+            picker.refresh();
+        }
+
+        const int delta = (kDown & (HidNpadButton_Down | HidNpadButton_StickLDown)) ? +1
+                        : (kDown & (HidNpadButton_Up   | HidNpadButton_StickLUp))   ? -1
+                        : 0;
+        const bool press_a = (kDown & HidNpadButton_A) != 0;
+
+        if (active_panel == 0) {
+            if (delta != 0) overlays_panel.moveSelection(delta);
+            if (press_a)    overlays_panel.toggleSelected();
+        } else if (active_panel == 1) {
+            if (delta != 0) settings_panel.moveSelection(delta);
+            if (press_a)    settings_panel.toggleSelected(&plugin, has_plugin);
+        } else {
+            if (delta != 0) picker.moveSelection(delta);
+            if (press_a)    picker.toggle(picker.selected());
         }
 
         const uint64_t now = armGetSystemTick();
         const uint32_t dt_us = static_cast<uint32_t>(((now - prev_ticks) * 1000000ULL) / (freq ? freq : 19200000ULL));
         prev_ticks = now;
-        hud.tracker.pushFrametimeUs(dt_us);
-        hud.has_frame = true;
-
-        if ((frame_num++ % 30u) == 0u) {
-            if (has_plugin) {
-                serviceDispatchOut(&plugin, MangoHudCmd_GetTelemetry, hud.telemetry);
-            } else {
-                local_tel.sample(hud.telemetry);
-            }
-            u64 used = 0, total = 0;
-            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-            hud.last_frame.mem_used_bytes  = used;
-            hud.last_frame.mem_total_bytes = total;
-        }
 
         if (gfx_ok) {
             int slot = -1;
             if (renderer.beginFrame(&slot)) {
                 io.DeltaTime = dt_us > 0 ? static_cast<float>(dt_us) * 1e-6f : (1.0f / 60.0f);
                 ImGui::NewFrame();
-                mangohud::renderHud(hud, static_cast<float>(kWidth), static_cast<float>(kHeight));
-                picker.renderUi(static_cast<float>(kWidth), static_cast<float>(kHeight));
-                plugin_panel.renderUi(focus_plugin_panel, static_cast<float>(kWidth), static_cast<float>(kHeight));
+
+                // Top header bar
+                ImGui::SetNextWindowPos(ImVec2(16.0f, 12.0f), ImGuiCond_Always);
+                ImGui::SetNextWindowSize(ImVec2(kWidth - 32.0f, 52.0f), ImGuiCond_Always);
+                ImGui::Begin("##Header", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
+                ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "libinject Overlay Manager");
+                ImGui::SameLine(280.0f);
+                ImGui::Text("Overlays: %d/%d ON   |   LFS Auto-Inject: %s",
+                            overlays_panel.enabled_count, overlays_panel.count,
+                            (settings_panel.lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) ? "ON" : "OFF");
+                ImGui::SameLine(760.0f);
+                ImGui::TextDisabled("ZL/ZR: Panel   A: Toggle   Y: Refresh   +: Exit");
+                ImGui::End();
+
+                const float top_y = 74.0f;
+                const float col_h = kHeight - top_y - 16.0f;
+                const float left_w = 616.0f;
+                const float right_x = 16.0f + left_w + 16.0f;
+                const float right_w = kWidth - right_x - 16.0f;
+
+                overlays_panel.renderUi(16.0f, top_y, left_w, col_h, active_panel == 0);
+                settings_panel.renderUi(right_x, top_y, right_w, 270.0f, active_panel == 1);
+                picker.renderUi(right_x, top_y + 282.0f, right_w, col_h - 282.0f, active_panel == 2);
+
                 ImGui::Render();
                 renderer.renderAndPresent(slot, ImGui::GetDrawData());
             }
@@ -345,8 +674,6 @@ int main(int argc, char* argv[]) {
 
     if (has_plugin)
         serviceClose(&plugin);
-    else
-        local_tel.shutdown();
 
     renderer.shutdown();
     ImGui::DestroyContext();

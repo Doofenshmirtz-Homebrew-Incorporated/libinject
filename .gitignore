@@ -2,6 +2,7 @@
 core/build/
 hook/build/
 hook/deploy/
+modules/build/
 overlay/build/
 
 # Intermediate compiler/linker outputs

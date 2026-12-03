@@ -90,6 +90,20 @@ bool     hostIsRebindingCombo();
 HubLayout hostGetLayout();
 void      hostSetLayout(HubLayout layout);
 
+/// Introspection for the built-in Modules overview tab.
+struct HostEntrySummary {
+    char     id[40];
+    char     title[48];
+    char     version[24];
+    char     author[40];
+    uint32_t flags;
+    bool     hud_enabled;
+    int32_t  slot;
+};
+int  hostListEntries(HostEntrySummary* out, int max_out);
+bool hostSetEntryHudEnabled(int32_t slot, bool enabled);
+bool hostSelectEntrySlot(int32_t slot);
+
 /// Returns the singleton OunceOverlayApi* (same pointer returned by libinjectGetApi()).
 const OunceOverlayApi* hostGetApi();
 

@@ -30,14 +30,14 @@ public:
     const GameEntry& entry(size_t i) const { return m_entries[i]; }
     const char* statusLine() const { return m_status; }
 
-    /// Draws the Dear ImGui game picker panel.
-    void renderUi(float display_w, float display_h) const;
+    /// Draws the Dear ImGui game picker panel inside the given rect.
+    void renderUi(float x, float y, float w, float h, bool focused) const;
 
 private:
     GameEntry m_entries[kMaxGames] = {};
     size_t    m_count = 0;
     size_t    m_selected = 0;
-    char      m_status[160] = "Press A to install/remove MangoHud subsdk9 for a game.";
+    char      m_status[160] = "Press A to install/remove libinject subsdk9 per game.";
 };
 
 } // namespace mangohud

@@ -30,7 +30,7 @@ CXXFLAGS        := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
 all: plugin overlay
 
 plugin: $(OUT)/mangohud.nso
-overlay: $(OUT)/mangohud-overlay.nro
+overlay: $(OUT)/libinject-manager.nro
 
 $(OUT):
 	mkdir -p $@
@@ -54,18 +54,18 @@ $(OUT)/mangohud.elf: $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o
 $(OUT)/mangohud.nso: $(OUT)/mangohud.elf
 	$(ELF2NSO) $< $@
 
-# 2. Switch 2 drako3d Dear ImGui overlay / test NRO
-$(OUT)/mangohud-overlay.elf: $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/telemetry.o $(OUT)/embedded_assets.o $(CORE_LIB) $(OUT)/switch.specs
+# 2. Switch 2 drako3d Dear ImGui libinject Overlay Manager NRO
+$(OUT)/libinject-manager.elf: $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/embedded_assets.o $(CORE_LIB) $(OUT)/switch.specs
 	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
-	    $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/telemetry.o $(OUT)/embedded_assets.o $(CORE_LIB) \
+	    $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/embedded_assets.o $(CORE_LIB) \
 	    -L$(DRAKO3D_DIR)/lib -ldrako3d \
 	    -L$(LIBOUNCE)/lib -lounce -lm -o $@
 
-$(OUT)/mangohud-overlay.nacp: | $(OUT)
-	$(NACPTOOL) --create "MangoHud Ounce" "mangohud-ounce" "0.1.0" $@
+$(OUT)/libinject-manager.nacp: | $(OUT)
+	$(NACPTOOL) --create "libinject Manager" "libinject" "0.2.0" $@
 
-$(OUT)/mangohud-overlay.nro: $(OUT)/mangohud-overlay.elf $(OUT)/mangohud-overlay.nacp
-	$(ELF2NRO) $< $@ --nacp=$(OUT)/mangohud-overlay.nacp
+$(OUT)/libinject-manager.nro: $(OUT)/libinject-manager.elf $(OUT)/libinject-manager.nacp
+	$(ELF2NRO) $< $@ --nacp=$(OUT)/libinject-manager.nacp
 
 clean:
 	rm -rf $(OUT)

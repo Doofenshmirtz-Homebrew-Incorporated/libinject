@@ -74,6 +74,7 @@ void arenaFree(void* ptr, void*) {
 struct EntrySlot {
     bool                  active = false;
     bool                  init_called = false;
+    bool                  hud_enabled = true;
     uint32_t              reg_seq = 0;
     char                  id[40] = {};
     char                  title[48] = {};
@@ -1098,6 +1099,7 @@ bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner) {
     int count = 0;
     for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i) {
         if (g_entries[i].active &&
+            g_entries[i].hud_enabled &&
             (g_entries[i].desc.flags & OUNCE_ENTRY_HAS_HUD) &&
             g_entries[i].desc.on_draw_hud) {
             order[count++] = i;
@@ -1192,6 +1194,64 @@ void hostSetLayout(HubLayout layout) {
     if (layout == HubLayout::TeslaDrawer)
         g_drawer_in_module = true; // stay on current tab when switching layout from Overlay tab
     cfgSetInt("overlay", "layout", static_cast<int32_t>(layout));
+}
+
+int hostListEntries(HostEntrySummary* out, int max_out) {
+    if (!out || max_out <= 0) return 0;
+    int order[OUNCE_OVERLAY_MAX_ENTRIES];
+    int count = 0;
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i) {
+        if (g_entries[i].active)
+            order[count++] = i;
+    }
+    for (int i = 1; i < count; ++i) {
+        const int key = order[i];
+        int j = i - 1;
+        while (j >= 0) {
+            const auto& a = g_entries[order[j]];
+            const auto& b = g_entries[key];
+            const bool swap = (a.desc.sort_order > b.desc.sort_order) ||
+                              (a.desc.sort_order == b.desc.sort_order && a.reg_seq > b.reg_seq);
+            if (!swap) break;
+            order[j + 1] = order[j];
+            --j;
+        }
+        order[j + 1] = key;
+    }
+    int n = count < max_out ? count : max_out;
+    for (int i = 0; i < n; ++i) {
+        const EntrySlot& s = g_entries[order[i]];
+        HostEntrySummary& dst = out[i];
+        dst = {};
+        copyBounded(dst.id, sizeof(dst.id), s.id);
+        copyBounded(dst.title, sizeof(dst.title), s.title);
+        copyBounded(dst.version, sizeof(dst.version), s.version);
+        copyBounded(dst.author, sizeof(dst.author), s.author);
+        dst.flags       = s.desc.flags;
+        dst.hud_enabled = s.hud_enabled;
+        dst.slot        = order[i];
+    }
+    return n;
+}
+
+bool hostSetEntryHudEnabled(int32_t slot, bool enabled) {
+    if (slot < 0 || slot >= static_cast<int32_t>(OUNCE_OVERLAY_MAX_ENTRIES))
+        return false;
+    if (!g_entries[slot].active)
+        return false;
+    g_entries[slot].hud_enabled = enabled;
+    return true;
+}
+
+bool hostSelectEntrySlot(int32_t slot) {
+    if (slot < 0 || slot >= static_cast<int32_t>(OUNCE_OVERLAY_MAX_ENTRIES))
+        return false;
+    if (!g_entries[slot].active)
+        return false;
+    g_selected_slot = slot;
+    if (g_hub_layout == HubLayout::TeslaDrawer)
+        g_drawer_in_module = true;
+    return true;
 }
 
 bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anchor) {

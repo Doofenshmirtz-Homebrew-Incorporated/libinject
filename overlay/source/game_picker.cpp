@@ -242,12 +242,10 @@ bool GamePicker::toggle(size_t index) {
     return false;
 }
 
-void GamePicker::renderUi(float display_w, float display_h) const {
-    const float w = display_w * 0.64f;
-    const float h = display_h * 0.72f;
-    ImGui::SetNextWindowPos(ImVec2(display_w * 0.32f, display_h * 0.14f), ImGuiCond_Always);
+void GamePicker::renderUi(float x, float y, float w, float h, bool focused) const {
+    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.86f);
+    ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
 
     const ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoResize |
@@ -255,7 +253,11 @@ void GamePicker::renderUi(float display_w, float display_h) const {
         ImGuiWindowFlags_NoCollapse |
         ImGuiWindowFlags_NoSavedSettings;
 
-    if (ImGui::Begin("MangoHud Ounce - Game Hook Manager (subsdk9)", nullptr, flags)) {
+    const char* title = focused
+        ? "Per-Game Hooks [ACTIVE] (manual subsdk9)###GameHooks"
+        : "Per-Game Hooks (manual subsdk9)###GameHooks";
+
+    if (ImGui::Begin(title, nullptr, flags)) {
         ImGui::TextWrapped("%s", m_status);
         ImGui::Separator();
 
@@ -265,7 +267,7 @@ void GamePicker::renderUi(float display_w, float display_h) const {
             if (ImGui::BeginChild("##GameList", ImVec2(0, 0), false)) {
                 for (size_t i = 0; i < m_count; ++i) {
                     const GameEntry& e = m_entries[i];
-                    const bool is_sel = (i == m_selected);
+                    const bool is_sel = focused && (i == m_selected);
                     if (is_sel)
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.18f, 0.90f, 0.48f, 1.0f));
 

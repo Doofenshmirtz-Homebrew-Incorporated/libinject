@@ -55,7 +55,7 @@ test: | $(OUT)
 	    -I../include -I../common -I$(IMGUI_DIR) -I../hook/source/program \
 	    ../hook/source/program/overlay_host.cpp \
 	    ../hook/source/program/builtin_mods.cpp \
-	    ../hook/source/modules/mangohud_mod.cpp \
+	    ../modules/mangohud/mangohud_mod.cpp \
 	    $(IMGUI_SRCS) $(OUT)/sample_mod_host.o \
 	    tests/test_overlay_api.cpp -o $(OUT)/test_overlay_api
 	$(OUT)/test_overlay_api

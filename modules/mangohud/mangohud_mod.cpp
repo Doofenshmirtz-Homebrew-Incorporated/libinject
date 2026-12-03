@@ -292,3 +292,9 @@ extern "C" void libinjectRegisterMangoHudModule(const LibInjectApi* api) {
     d.on_draw_hud   = mhOnDrawHud;
     api->register_entry(&d);
 }
+
+#if defined(LIBINJECT_STANDALONE_MODULE)
+extern "C" void libinjectModMain(const LibInjectApi* api) {
+    libinjectRegisterMangoHudModule(api);
+}
+#endif

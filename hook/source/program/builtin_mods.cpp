@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "builtin_mods.hpp"
 #include "overlay_host.hpp"
-#include "../modules/mangohud_mod.hpp"
 #if defined(__SWITCH2__)
 #include "../lib/kaihen/mangohud_client.h"
 #endif
@@ -12,6 +11,71 @@
 namespace ounce_overlay {
 
 namespace {
+
+// ============================================================================
+// 0. Loaded Overlays / Modules Overview Tab (shows every active module!)
+// ============================================================================
+
+bool isBuiltinId(const char* id) {
+    return std::strcmp(id, "modules_list") == 0 ||
+           std::strcmp(id, "console") == 0 ||
+           std::strcmp(id, "kaihen_plugins") == 0 ||
+           std::strcmp(id, "module_inspector") == 0 ||
+           std::strcmp(id, "overlay_settings") == 0;
+}
+
+void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
+    HostEntrySummary list[OUNCE_OVERLAY_MAX_ENTRIES];
+    const int total = hostListEntries(list, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
+
+    int external_count = 0;
+    for (int i = 0; i < total; ++i) {
+        if (!isBuiltinId(list[i].id))
+            ++external_count;
+    }
+
+    api->ui.text("Active Overlays: %d external  (%d total)", external_count, total);
+    api->ui.text_disabled("Drop overlay .nso modules in sdmc:/kaihen/modules/");
+    api->ui.separator();
+
+    if (external_count == 0) {
+        api->ui.text_colored(0.95f, 0.80f, 0.30f, 1.0f, "No external overlays loaded.");
+        api->ui.text_disabled("Enable overlays (e.g. mangohud.nso) in libinject Manager.");
+    } else {
+        for (int i = 0; i < total; ++i) {
+            const HostEntrySummary& e = list[i];
+            if (isBuiltinId(e.id))
+                continue;
+            const bool has_hud  = (e.flags & OUNCE_ENTRY_HAS_HUD) != 0;
+            const bool has_menu = (e.flags & OUNCE_ENTRY_HAS_MENU) != 0;
+            api->ui.text_colored(0.28f, 0.85f, 0.56f, 1.0f, "%s", e.title);
+            if (e.version[0]) {
+                api->ui.same_line(0.0f, 6.0f);
+                api->ui.text_disabled("v%s", e.version);
+            }
+            if (e.author[0]) {
+                api->ui.same_line(0.0f, 6.0f);
+                api->ui.text_disabled("by %s", e.author);
+            }
+            if (has_hud) {
+                bool hud_on = e.hud_enabled;
+                char chk[48];
+                std::snprintf(chk, sizeof(chk), "HUD##hud_%d", e.slot);
+                if (api->ui.checkbox(chk, &hud_on))
+                    hostSetEntryHudEnabled(e.slot, hud_on);
+                if (has_menu)
+                    api->ui.same_line(0.0f, 10.0f);
+            }
+            if (has_menu) {
+                char btn[48];
+                std::snprintf(btn, sizeof(btn), "Open Tab##open_%d", e.slot);
+                if (api->ui.small_button(btn))
+                    hostSelectEntrySlot(e.slot);
+            }
+            api->ui.separator();
+        }
+    }
+}
 
 // ============================================================================
 // 1. In-Game Console / Log Viewer (CET-style, works with zero kaiHEN plugin!)
@@ -256,8 +320,20 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
 void registerBuiltinEntries(const OunceOverlayApi* api, bool include_kaihen_plugins) {
     if (!api) return;
 
-    // Register MangoHud purely as an example module using the public C ABI.
-    libinjectRegisterMangoHudModule(api);
+    // Built-in runtime tabs only — MangoHud and other overlays load separately
+    // from /kaihen/modules/*.nso so libinject works completely without MangoHud.
+    {
+        OunceOverlayEntryDesc d{};
+        d.struct_size   = sizeof(d);
+        d.id            = "modules_list";
+        d.title         = "Overlays";
+        d.version       = "1.0";
+        d.author        = "libinject";
+        d.flags         = OUNCE_ENTRY_HAS_MENU;
+        d.sort_order    = 5;
+        d.on_draw_entry = modulesListOnDrawEntry;
+        api->register_entry(&d);
+    }
 
     {
         OunceOverlayEntryDesc d{};

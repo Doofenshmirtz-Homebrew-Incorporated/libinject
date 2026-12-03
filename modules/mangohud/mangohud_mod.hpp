@@ -4,7 +4,7 @@
 // direct dependencies on NVN, Dear ImGui internals, or kaiHEN plugins.
 #pragma once
 
-#include "../../../include/libinject.h"
+#include "../../include/libinject.h"
 
 #ifdef __cplusplus
 extern "C" {

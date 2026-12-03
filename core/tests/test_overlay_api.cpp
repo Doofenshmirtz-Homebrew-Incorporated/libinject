@@ -7,6 +7,7 @@
 #include "../../include/libinject.hpp"
 #include "../../hook/source/program/overlay_host.hpp"
 #include "../../hook/source/program/builtin_mods.hpp"
+#include "../../modules/mangohud/mangohud_mod.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -171,9 +172,12 @@ int main() {
     assert(api->struct_size == sizeof(OunceOverlayApi));
     assert(!api->is_overlay_open());
 
-    // Register built-in tabs (MangoHud example, Console, Inspector, Overlay).
+    // Register built-in runtime tabs ONLY (Overlays, Console, Inspector, Overlay) — NO MangoHud baked in!
     ounce_overlay::registerBuiltinEntries(api, false);
-    assert(api->get_entry_count() == 5); // probe + 4 builtins
+    assert(api->get_entry_count() == 5); // probe + 4 core builtins
+
+    // Now register MangoHud as an independent external example module via libinject.h.
+    libinjectRegisterMangoHudModule(api);
 
     // Register external C sample_mod via ounceOverlayModMain().
     ounceOverlayModMain(api);
@@ -187,8 +191,8 @@ int main() {
     assert(cpp_mod.enabled.get(api) == true);
     assert(cpp_mod.scale.get(api) > 1.49f && cpp_mod.scale.get(api) < 1.51f);
 
-    // Built-ins (4) + probe (1) + sample_mod (1) + cpp_mod (1) = 7 modules.
-    assert(api->get_entry_count() == 7);
+    // Core builtins (4) + probe (1) + mangohud (1) + sample_mod (1) + cpp_mod (1) = 8 modules.
+    assert(api->get_entry_count() == 8);
 
     // Duplicate ID rejected.
     OunceOverlayEntryDesc dup{};
@@ -243,8 +247,8 @@ int main() {
     assert(probe.opens == 1);
     assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
 
-    // Switch through all 7 tabs via ZR and render every tab cleanly under ASan/UBSan!
-    for (int step = 0; step < 7; ++step) {
+    // Switch through all 8 tabs via ZR and render every tab cleanly under ASan/UBSan!
+    for (int step = 0; step < 8; ++step) {
         ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_ZR, 1.0f / 60.0f);
         assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
         ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
