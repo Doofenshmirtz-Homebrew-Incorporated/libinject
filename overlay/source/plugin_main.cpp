@@ -261,6 +261,202 @@ bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32
     return R_SUCCEEDED(wrc);
 }
 
+constexpr char kKaihenIniPath[] = "/kaihen/config/kaihen.ini";
+
+bool parseIniBoolToken(const char* s) {
+    while (*s == ' ' || *s == '\t') ++s;
+    return std::strncmp(s, "1", 1) == 0 || std::strncmp(s, "true", 4) == 0;
+}
+
+bool kaihenIniGetModules(PluginContext* ctx, uint32_t* out_mask) {
+    *out_mask = 0;
+    if (!ctx->sd_ok)
+        return false;
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Read, &f)))
+        return true; // missing file => defaults (all 0)
+    char buf[8192];
+    u64 got = 0;
+    const Result rrc = fsFileRead(&f, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+    fsFileClose(&f);
+    if (R_FAILED(rrc))
+        return false;
+    buf[got] = '\0';
+
+    bool in_modules = false;
+    char* p = buf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* s = p;
+        while (*s == ' ' || *s == '\t' || *s == '\r') ++s;
+        if (*s == '[') {
+            char* rb = std::strchr(s, ']');
+            if (rb) {
+                *rb = '\0';
+                in_modules = (std::strcmp(s + 1, "modules") == 0);
+            }
+        } else if (in_modules && *s != '\0' && *s != ';' && *s != '#') {
+            char* eq = std::strchr(s, '=');
+            if (eq) {
+                char* ke = eq;
+                while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                *ke = '\0';
+                const bool val = parseIniBoolToken(eq + 1);
+                if (std::strcmp(s, "attach") == 0) {
+                    if (val) *out_mask |= MANGOHUD_LFS_MOD_ATTACH;
+                    else     *out_mask &= ~MANGOHUD_LFS_MOD_ATTACH;
+                } else if (std::strcmp(s, "libinject") == 0) {
+                    if (val) *out_mask |= MANGOHUD_LFS_MOD_LIBINJECT;
+                    else     *out_mask &= ~MANGOHUD_LFS_MOD_LIBINJECT;
+                } else if (std::strcmp(s, "dropin") == 0) {
+                    if (val) *out_mask |= MANGOHUD_LFS_MOD_DROPIN;
+                    else     *out_mask &= ~MANGOHUD_LFS_MOD_DROPIN;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return true;
+}
+
+bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
+    if (!ctx->sd_ok)
+        return false;
+    fsFsCreateDirectory(&ctx->sd, "/kaihen");
+    fsFsCreateDirectory(&ctx->sd, "/kaihen/config");
+
+    char inbuf[8192];
+    size_t in_len = 0;
+    {
+        FsFile f{};
+        if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Read, &f))) {
+            u64 got = 0;
+            if (R_SUCCEEDED(fsFileRead(&f, 0, inbuf, sizeof(inbuf) - 1, FsReadOption_None, &got)))
+                in_len = static_cast<size_t>(got);
+            fsFileClose(&f);
+        }
+    }
+    inbuf[in_len] = '\0';
+
+    char outbuf[8448];
+    size_t out_len = 0;
+    auto appendStr = [&](const char* str) {
+        size_t n = std::strlen(str);
+        if (out_len + n < sizeof(outbuf) - 1) {
+            std::memcpy(outbuf + out_len, str, n);
+            out_len += n;
+        }
+    };
+    auto appendModulesKeys = [&](bool wrote_attach, bool wrote_libinject, bool wrote_dropin) {
+        char tmp[64];
+        if (!wrote_attach) {
+            std::snprintf(tmp, sizeof(tmp), "attach = %u\n", (mask & MANGOHUD_LFS_MOD_ATTACH) ? 1u : 0u);
+            appendStr(tmp);
+        }
+        if (!wrote_libinject) {
+            std::snprintf(tmp, sizeof(tmp), "libinject = %u\n", (mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1u : 0u);
+            appendStr(tmp);
+        }
+        if (!wrote_dropin) {
+            std::snprintf(tmp, sizeof(tmp), "dropin = %u\n", (mask & MANGOHUD_LFS_MOD_DROPIN) ? 1u : 0u);
+            appendStr(tmp);
+        }
+    };
+
+    bool saw_modules = false;
+    bool in_modules  = false;
+    bool wrote_attach = false, wrote_libinject = false, wrote_dropin = false;
+
+    char* p = inbuf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t llen = std::strlen(p);
+        while (llen > 0 && p[llen - 1] == '\r') p[--llen] = '\0';
+
+        char* s = p;
+        while (*s == ' ' || *s == '\t') ++s;
+
+        if (*s == '[') {
+            if (in_modules) {
+                appendModulesKeys(wrote_attach, wrote_libinject, wrote_dropin);
+                wrote_attach = wrote_libinject = wrote_dropin = true;
+                in_modules = false;
+            }
+            const char* rb = std::strchr(s, ']');
+            if (rb && static_cast<size_t>(rb - (s + 1)) == 7 &&
+                std::memcmp(s + 1, "modules", 7) == 0) {
+                saw_modules = true;
+                in_modules  = true;
+            }
+            appendStr(p);
+            appendStr("\n");
+        } else if (in_modules && *s != '\0' && *s != ';' && *s != '#') {
+            const char* eq = std::strchr(s, '=');
+            bool replaced = false;
+            if (eq) {
+                const char* ke = eq;
+                while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) --ke;
+                const size_t klen = static_cast<size_t>(ke - s);
+                char tmp[64];
+                if (klen == 6 && std::memcmp(s, "attach", 6) == 0) {
+                    if (!wrote_attach) {
+                        std::snprintf(tmp, sizeof(tmp), "attach = %u\n", (mask & MANGOHUD_LFS_MOD_ATTACH) ? 1u : 0u);
+                        appendStr(tmp);
+                        wrote_attach = true;
+                    }
+                    replaced = true;
+                } else if (klen == 9 && std::memcmp(s, "libinject", 9) == 0) {
+                    if (!wrote_libinject) {
+                        std::snprintf(tmp, sizeof(tmp), "libinject = %u\n", (mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1u : 0u);
+                        appendStr(tmp);
+                        wrote_libinject = true;
+                    }
+                    replaced = true;
+                } else if (klen == 6 && std::memcmp(s, "dropin", 6) == 0) {
+                    if (!wrote_dropin) {
+                        std::snprintf(tmp, sizeof(tmp), "dropin = %u\n", (mask & MANGOHUD_LFS_MOD_DROPIN) ? 1u : 0u);
+                        appendStr(tmp);
+                        wrote_dropin = true;
+                    }
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                appendStr(p);
+                appendStr("\n");
+            }
+        } else {
+            appendStr(p);
+            appendStr("\n");
+        }
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    if (in_modules) {
+        appendModulesKeys(wrote_attach, wrote_libinject, wrote_dropin);
+    } else if (!saw_modules) {
+        if (out_len > 0 && outbuf[out_len - 1] != '\n')
+            appendStr("\n");
+        appendStr("[modules]\n");
+        appendModulesKeys(false, false, false);
+    }
+
+    fsFsDeleteFile(&ctx->sd, kKaihenIniPath);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, kKaihenIniPath, static_cast<s64>(out_len), 0)))
+        return false;
+    FsFile wf{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Write, &wf)))
+        return false;
+    const Result wrc = fsFileWrite(&wf, 0, outbuf, out_len, FsWriteOption_Flush);
+    fsFileClose(&wf);
+    return R_SUCCEEDED(wrc);
+}
+
 bool initPluginHid() {
     if (R_FAILED(hidInitialize()))
         return false;
@@ -420,6 +616,29 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         req.key[sizeof(req.key) - 1] = '\0';
         mutexLock(&ctx->lock);
         const bool ok = modCfgSetInt(ctx, req.mod_id, req.key, req.value);
+        mutexUnlock(&ctx->lock);
+        return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+
+    case MangoHudCmd_LayeredFsGetModules: {
+        uint32_t mask = 0;
+        mutexLock(&ctx->lock);
+        const bool ok = kaihenIniGetModules(ctx, &mask);
+        mutexUnlock(&ctx->lock);
+        if (!ok)
+            return MAKERESULT(Module_Libnx, LibnxError_IoError);
+        std::memcpy(output, &mask, sizeof(mask));
+        *output_size = sizeof(mask);
+        return 0;
+    }
+
+    case MangoHudCmd_LayeredFsSetModules: {
+        if (!input || input_size < sizeof(uint32_t))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        uint32_t mask = 0;
+        std::memcpy(&mask, input, sizeof(mask));
+        mutexLock(&ctx->lock);
+        const bool ok = kaihenIniSetModules(ctx, mask);
         mutexUnlock(&ctx->lock);
         return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
     }

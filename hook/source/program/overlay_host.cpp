@@ -95,6 +95,16 @@ uint64_t       g_prev_buttons = 0;
 uint64_t       g_buttons_pressed = 0;
 float          g_last_dt = 1.0f / 60.0f;
 
+// Tesla-inspired configurable launch combo & layout state (persisted via overlay.*).
+constexpr uint64_t kDefaultToggleCombo = OUNCE_BTN_PLUS | OUNCE_BTN_MINUS;
+constexpr uint64_t kValidComboMask     = 0xFFFFULL;
+uint64_t       g_toggle_combo          = kDefaultToggleCombo;
+HubLayout      g_hub_layout            = HubLayout::CetTwoPane;
+bool           g_drawer_in_module      = false;
+int            g_rebind_state          = 0; // 0=idle, 1=wait_release, 2=capturing
+uint64_t       g_rebind_peak           = 0;
+float          g_rebind_timer          = 0.0f;
+
 OunceFrameInfo g_frame_info{};
 OunceTelemetry g_telemetry{};
 
@@ -887,6 +897,24 @@ bool hostInit(const HostCallbacks& cbs) {
 
     g_inited = true;
 
+    // Load persisted overlay UX preferences (hotkey combo & layout).
+    {
+        int32_t saved_combo = static_cast<int32_t>(kDefaultToggleCombo);
+        cfgGetInt("overlay", "key_combo", saved_combo, &saved_combo);
+        const uint64_t m = static_cast<uint64_t>(static_cast<uint32_t>(saved_combo)) & kValidComboMask;
+        g_toggle_combo = (m != 0) ? m : kDefaultToggleCombo;
+
+        int32_t saved_layout = 0;
+        cfgGetInt("overlay", "layout", 0, &saved_layout);
+        g_hub_layout = (saved_layout == static_cast<int32_t>(HubLayout::TeslaDrawer))
+                           ? HubLayout::TeslaDrawer
+                           : HubLayout::CetTwoPane;
+    }
+    g_drawer_in_module = false;
+    g_rebind_state = 0;
+    g_rebind_peak = 0;
+    g_rebind_timer = 0.0f;
+
     // Fire deferred on_init() for any sibling subsdk modules registered prior to hostInit().
     ensureValidSelection();
     for (auto& s : g_entries) {
@@ -915,6 +943,12 @@ void hostShutdown() {
     g_font_w = g_font_h = 0;
     g_inited = false;
     g_overlay_open = false;
+    g_toggle_combo = kDefaultToggleCombo;
+    g_hub_layout = HubLayout::CetTwoPane;
+    g_drawer_in_module = false;
+    g_rebind_state = 0;
+    g_rebind_peak = 0;
+    g_rebind_timer = 0.0f;
 }
 
 void hostRecordFrametimeUs(uint32_t dt_us,
@@ -981,27 +1015,66 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
     g_prev_buttons    = buttons;
     g_buttons         = buttons;
 
-    // Rising-edge + & - toggle.
-    const bool combo = (buttons & (OUNCE_BTN_PLUS | OUNCE_BTN_MINUS)) == (OUNCE_BTN_PLUS | OUNCE_BTN_MINUS);
-    if (combo && !g_combo_latched) {
-        g_combo_latched = true;
-        apiSetOverlayOpen(!g_overlay_open);
-    } else if (!combo) {
-        g_combo_latched = false;
-    }
+    const uint64_t masked_btns = buttons & kValidComboMask;
 
-    if (g_overlay_open) {
-        if (g_buttons_pressed & OUNCE_BTN_B) {
-            apiSetOverlayOpen(false);
-        } else if (g_buttons_pressed & (OUNCE_BTN_ZL | OUNCE_BTN_ZR)) {
-            int slots[OUNCE_OVERLAY_MAX_ENTRIES];
-            const int n = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
-            if (n > 1) {
-                int cur_pos = 0;
-                for (int i = 0; i < n; ++i)
-                    if (slots[i] == g_selected_slot) cur_pos = i;
-                const int dir = (g_buttons_pressed & OUNCE_BTN_ZR) ? +1 : -1;
-                g_selected_slot = slots[(cur_pos + n + dir) % n];
+    // Interactive hotkey rebind state machine (holds >=2 buttons, commits on release).
+    if (g_rebind_state != 0) {
+        g_rebind_timer += g_last_dt;
+        if (g_rebind_timer > 6.0f) {
+            g_rebind_state = 0;
+            g_rebind_peak = 0;
+        } else if (g_rebind_state == 1) {
+            if (masked_btns == 0) {
+                g_rebind_state = 2;
+                g_rebind_peak = 0;
+                g_rebind_timer = 0.0f;
+            }
+        } else if (g_rebind_state == 2) {
+            if (masked_btns != 0) {
+                g_rebind_peak |= masked_btns;
+            } else if (g_rebind_peak != 0) {
+                // Count set bits in g_rebind_peak.
+                int bits = 0;
+                for (uint64_t t = g_rebind_peak; t; t &= (t - 1)) ++bits;
+                if (bits >= 2) {
+                    hostSetToggleCombo(g_rebind_peak);
+                    g_combo_latched = false;
+                }
+                g_rebind_state = 0;
+                g_rebind_peak = 0;
+            }
+        }
+    } else {
+        // Rising-edge configurable hotkey toggle.
+        const uint64_t req_combo = g_toggle_combo ? g_toggle_combo : kDefaultToggleCombo;
+        const bool combo = (masked_btns & req_combo) == req_combo;
+        if (combo && !g_combo_latched) {
+            g_combo_latched = true;
+            const bool next_open = !g_overlay_open;
+            if (next_open)
+                g_drawer_in_module = false;
+            apiSetOverlayOpen(next_open);
+        } else if (!combo) {
+            g_combo_latched = false;
+        }
+
+        if (g_overlay_open) {
+            if (g_buttons_pressed & OUNCE_BTN_B) {
+                if (g_hub_layout == HubLayout::TeslaDrawer && g_drawer_in_module) {
+                    g_drawer_in_module = false;
+                } else {
+                    apiSetOverlayOpen(false);
+                }
+            } else if (g_buttons_pressed & (OUNCE_BTN_ZL | OUNCE_BTN_ZR)) {
+                int slots[OUNCE_OVERLAY_MAX_ENTRIES];
+                const int n = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
+                if (n > 1) {
+                    int cur_pos = 0;
+                    for (int i = 0; i < n; ++i)
+                        if (slots[i] == g_selected_slot) cur_pos = i;
+                    const int dir = (g_buttons_pressed & OUNCE_BTN_ZR) ? +1 : -1;
+                    g_selected_slot = slots[(cur_pos + n + dir) % n];
+                }
             }
         }
     }
@@ -1062,32 +1135,103 @@ bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner) {
 }
 
 bool hostIsOverlayOpen() { return g_overlay_open; }
-void hostSetOverlayOpen(bool open) { apiSetOverlayOpen(open); }
+void hostSetOverlayOpen(bool open) {
+    if (open)
+        g_drawer_in_module = false;
+    apiSetOverlayOpen(open);
+}
 
-bool hostRenderHub(uint8_t* out_rgb) {
+uint64_t hostGetToggleCombo() { return g_toggle_combo; }
+
+void hostSetToggleCombo(uint64_t mask) {
+    mask &= kValidComboMask;
+    if (mask == 0) mask = kDefaultToggleCombo;
+    g_toggle_combo = mask;
+    cfgSetInt("overlay", "key_combo", static_cast<int32_t>(static_cast<uint32_t>(mask)));
+}
+
+void hostFormatCombo(uint64_t mask, char* out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    struct BtnName { uint64_t bit; const char* name; };
+    static constexpr BtnName kNames[] = {
+        {OUNCE_BTN_L,      "L"},      {OUNCE_BTN_R,      "R"},
+        {OUNCE_BTN_ZL,     "ZL"},     {OUNCE_BTN_ZR,     "ZR"},
+        {OUNCE_BTN_PLUS,   "PLUS"},   {OUNCE_BTN_MINUS,  "MINUS"},
+        {OUNCE_BTN_LSTICK, "LS"},     {OUNCE_BTN_RSTICK, "RS"},
+        {OUNCE_BTN_UP,     "DUP"},    {OUNCE_BTN_DOWN,   "DDOWN"},
+        {OUNCE_BTN_LEFT,   "DLEFT"},  {OUNCE_BTN_RIGHT,  "DRIGHT"},
+        {OUNCE_BTN_A,      "A"},      {OUNCE_BTN_B,      "B"},
+        {OUNCE_BTN_X,      "X"},      {OUNCE_BTN_Y,      "Y"},
+    };
+    size_t pos = 0;
+    for (const auto& b : kNames) {
+        if ((mask & b.bit) == 0) continue;
+        const size_t nlen = std::strlen(b.name);
+        if (pos > 0 && pos + 1 < out_cap) out[pos++] = '+';
+        for (size_t i = 0; i < nlen && pos + 1 < out_cap; ++i)
+            out[pos++] = b.name[i];
+    }
+    out[pos] = '\0';
+    if (pos == 0)
+        copyBounded(out, out_cap, "PLUS+MINUS");
+}
+
+void hostStartComboRebind() {
+    g_rebind_state = 1;
+    g_rebind_peak = 0;
+    g_rebind_timer = 0.0f;
+}
+
+bool hostIsRebindingCombo() { return g_rebind_state != 0; }
+
+HubLayout hostGetLayout() { return g_hub_layout; }
+
+void hostSetLayout(HubLayout layout) {
+    g_hub_layout = layout;
+    if (layout == HubLayout::TeslaDrawer)
+        g_drawer_in_module = true; // stay on current tab when switching layout from Overlay tab
+    cfgSetInt("overlay", "layout", static_cast<int32_t>(layout));
+}
+
+bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anchor) {
     if (!g_inited || !g_overlay_open || !out_rgb)
         return false;
 
+    const bool is_drawer = (g_hub_layout == HubLayout::TeslaDrawer);
+    const int render_w = is_drawer ? kDrawerW : kHubW;
+    const int render_h = is_drawer ? kDrawerH : kHubH;
+
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(static_cast<float>(kHubW), static_cast<float>(kHubH));
+    io.DisplaySize = ImVec2(static_cast<float>(render_w), static_cast<float>(render_h));
     io.DeltaTime   = g_last_dt;
 
-    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (g_buttons & OUNCE_BTN_UP)    != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (g_buttons & OUNCE_BTN_DOWN)  != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (g_buttons & OUNCE_BTN_LEFT)  != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (g_buttons & OUNCE_BTN_RIGHT) != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (g_buttons & OUNCE_BTN_A)     != 0);
+    const uint64_t nav_btns = (g_rebind_state == 0) ? g_buttons : 0ULL;
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (nav_btns & OUNCE_BTN_UP)    != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (nav_btns & OUNCE_BTN_DOWN)  != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (nav_btns & OUNCE_BTN_LEFT)  != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (nav_btns & OUNCE_BTN_RIGHT) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (nav_btns & OUNCE_BTN_A)     != 0);
 
     ImGui::NewFrame();
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kHubW), static_cast<float>(kHubH)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(render_w), static_cast<float>(render_h)), ImGuiCond_Always);
+
+    char combo_str[48];
+    hostFormatCombo(g_toggle_combo, combo_str, sizeof(combo_str));
 
     char title_bar[96];
-    std::snprintf(title_bar, sizeof(title_bar),
-                  "libinject   |   %016llX   |   %.0f FPS###LibInjectHub",
-                  static_cast<unsigned long long>(g_frame_info.program_id),
-                  g_frame_info.fps_avg);
+    if (is_drawer) {
+        std::snprintf(title_bar, sizeof(title_bar),
+                      "libinject  |  %.0f FPS###LibInjectHub",
+                      g_frame_info.fps_avg);
+    } else {
+        std::snprintf(title_bar, sizeof(title_bar),
+                      "libinject   |   %016llX   |   %.0f FPS###LibInjectHub",
+                      static_cast<unsigned long long>(g_frame_info.program_id),
+                      g_frame_info.fps_avg);
+    }
 
     const ImGuiWindowFlags root_flags =
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -1102,46 +1246,102 @@ bool hostRenderHub(uint8_t* out_rgb) {
     const float footer_h = 30.0f;
     const float body_h   = ImGui::GetContentRegionAvail().y - footer_h;
 
-    // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
-    ImGui::BeginChild("##EntriesSidebar", ImVec2(178.0f, body_h), ImGuiChildFlags_Borders);
-    ImGui::TextDisabled("MODULES (%d)", n_menu);
-    ImGui::Separator();
-    for (int i = 0; i < n_menu; ++i) {
-        const EntrySlot& s = g_entries[slots[i]];
-        const bool is_sel = (slots[i] == g_selected_slot);
-        if (ImGui::Selectable(s.title, is_sel))
-            g_selected_slot = slots[i];
-    }
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-
-    // Right Pane: Active Module Tab Body
-    ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
-    if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
-        const EntrySlot& active = g_entries[g_selected_slot];
-        ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
-        if (active.desc.version) {
+    if (is_drawer) {
+        // Tesla-style compact left-edge vertical drawer with root list -> module drill-in.
+        ImGui::BeginChild("##TeslaDrawerBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+        if (!g_drawer_in_module) {
+            ImGui::TextDisabled("MODULES (%d)  %016llX",
+                                n_menu, static_cast<unsigned long long>(g_frame_info.program_id));
+            ImGui::Separator();
+            for (int i = 0; i < n_menu; ++i) {
+                const EntrySlot& s = g_entries[slots[i]];
+                const bool is_sel = (slots[i] == g_selected_slot);
+                char row[80];
+                if (s.version[0])
+                    std::snprintf(row, sizeof(row), "%s  (v%s)##mod_%d", s.title, s.version, i);
+                else
+                    std::snprintf(row, sizeof(row), "%s##mod_%d", s.title, i);
+                if (ImGui::Selectable(row, is_sel)) {
+                    g_selected_slot = slots[i];
+                    g_drawer_in_module = true;
+                }
+            }
+        } else if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
+            const EntrySlot& active = g_entries[g_selected_slot];
+            if (ImGui::SmallButton("< Modules"))
+                g_drawer_in_module = false;
             ImGui::SameLine();
-            ImGui::TextDisabled("v%s", active.desc.version);
+            ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
+            if (active.version[0]) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("v%s", active.version);
+            }
+            ImGui::Separator();
+            if (active.desc.on_draw_entry)
+                active.desc.on_draw_entry(&g_api, active.desc.user_data);
+            else
+                ImGui::TextDisabled("No menu UI registered.");
+        } else {
+            g_drawer_in_module = false;
         }
-        if (active.desc.author) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("by %s", active.desc.author);
-        }
+        ImGui::EndChild();
+
         ImGui::Separator();
-        if (active.desc.on_draw_entry)
-            active.desc.on_draw_entry(&g_api, active.desc.user_data);
-        else
-            ImGui::TextDisabled("No menu UI registered for this module.");
+        if (g_rebind_state != 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
+                               "Hold 2+ buttons then release to bind...");
+        } else if (!g_drawer_in_module) {
+            ImGui::TextDisabled("A: Open   B / %s: Close", combo_str);
+        } else {
+            ImGui::TextDisabled("A: Edit   B: Back   ZL/ZR: Tab");
+        }
     } else {
-        ImGui::TextDisabled("No overlay modules registered.");
-    }
-    ImGui::EndChild();
+        // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
+        ImGui::BeginChild("##EntriesSidebar", ImVec2(178.0f, body_h), ImGuiChildFlags_Borders);
+        ImGui::TextDisabled("MODULES (%d)", n_menu);
+        ImGui::Separator();
+        for (int i = 0; i < n_menu; ++i) {
+            const EntrySlot& s = g_entries[slots[i]];
+            const bool is_sel = (slots[i] == g_selected_slot);
+            if (ImGui::Selectable(s.title, is_sel))
+                g_selected_slot = slots[i];
+        }
+        ImGui::EndChild();
 
-    // Footer hint bar
-    ImGui::Separator();
-    ImGui::TextDisabled("ZL/ZR: Switch Tab   D-Pad: Move   A: Toggle   B or +&-: Close");
+        ImGui::SameLine();
+
+        // Right Pane: Active Module Tab Body
+        ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+        if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
+            const EntrySlot& active = g_entries[g_selected_slot];
+            ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
+            if (active.desc.version) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("v%s", active.desc.version);
+            }
+            if (active.desc.author) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("by %s", active.desc.author);
+            }
+            ImGui::Separator();
+            if (active.desc.on_draw_entry)
+                active.desc.on_draw_entry(&g_api, active.desc.user_data);
+            else
+                ImGui::TextDisabled("No menu UI registered for this module.");
+        } else {
+            ImGui::TextDisabled("No overlay modules registered.");
+        }
+        ImGui::EndChild();
+
+        // Footer hint bar
+        ImGui::Separator();
+        if (g_rebind_state != 0) {
+            ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
+                               "Rebinding hotkey: hold 2+ buttons, then release...");
+        } else {
+            ImGui::TextDisabled("ZL/ZR: Tab   D-Pad: Move   A: Select   B / %s: Close", combo_str);
+        }
+    }
 
     ImGui::End();
 
@@ -1152,7 +1352,10 @@ bool hostRenderHub(uint8_t* out_rgb) {
     }
 
     ImGui::Render();
-    rasterizeDrawData(ImGui::GetDrawData(), out_rgb, kHubW, kHubH);
+    rasterizeDrawData(ImGui::GetDrawData(), out_rgb, render_w, render_h);
+    if (out_w)           *out_w           = render_w;
+    if (out_h)           *out_h           = render_h;
+    if (out_left_anchor) *out_left_anchor = is_drawer;
     return true;
 }
 

@@ -47,6 +47,8 @@ typedef enum OunceButtonMask {
     OUNCE_BTN_B      = 1ULL << 1,
     OUNCE_BTN_X      = 1ULL << 2,
     OUNCE_BTN_Y      = 1ULL << 3,
+    OUNCE_BTN_LSTICK = 1ULL << 4,
+    OUNCE_BTN_RSTICK = 1ULL << 5,
     OUNCE_BTN_L      = 1ULL << 6,
     OUNCE_BTN_R      = 1ULL << 7,
     OUNCE_BTN_ZL     = 1ULL << 8,

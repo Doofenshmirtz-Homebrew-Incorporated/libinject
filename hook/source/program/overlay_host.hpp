@@ -13,8 +13,17 @@ namespace ounce_overlay {
 
 constexpr int kHubW    = 620;
 constexpr int kHubH    = 440;
+constexpr int kDrawerW = 380;
+constexpr int kDrawerH = 600;
+static_assert(kDrawerW * kDrawerH <= kHubW * kHubH,
+              "Tesla Left-Drawer must fit inside existing Hub staging buffer");
 constexpr int kHudMaxW = 360;
 constexpr int kHudMaxH = 340;
+
+enum class HubLayout : int {
+    CetTwoPane  = 0, ///< Centered 620x440 CyberEngineTweaks-style 2-pane hub
+    TeslaDrawer = 1, ///< Left-anchored 380x600 Tesla-style drill-in drawer
+};
 
 /// Platform callbacks supplied by subsdk9 (or test mocks on Linux host).
 struct HostCallbacks {
@@ -62,9 +71,24 @@ bool hostIsOverlayOpen();
 /// Sets overlay open/closed state, firing on_overlay_open/close on all entries.
 void hostSetOverlayOpen(bool open);
 
-/// Renders the compact 2-pane CET-style Base Hub into out_rgb (kHubW * kHubH * 3).
+/// Renders the active Hub (CET 2-Pane or Tesla Left-Drawer) into out_rgb.
 /// Returns true if pixels were rendered (false if overlay closed).
-bool hostRenderHub(uint8_t* out_rgb);
+/// Optional out_w/out_h/out_left_anchor report rendered panel size and placement.
+bool hostRenderHub(uint8_t* out_rgb,
+                   int* out_w = nullptr,
+                   int* out_h = nullptr,
+                   bool* out_left_anchor = nullptr);
+
+/// Configurable open/close hotkey combo (persisted in overlay.key_combo).
+uint64_t hostGetToggleCombo();
+void     hostSetToggleCombo(uint64_t mask);
+void     hostFormatCombo(uint64_t mask, char* out, size_t out_cap);
+void     hostStartComboRebind();
+bool     hostIsRebindingCombo();
+
+/// Hub layout mode (persisted in overlay.layout).
+HubLayout hostGetLayout();
+void      hostSetLayout(HubLayout layout);
 
 /// Returns the singleton OunceOverlayApi* (same pointer returned by libinjectGetApi()).
 const OunceOverlayApi* hostGetApi();

@@ -54,6 +54,10 @@ uint32_t mangohudClientGetButtons(uint64_t* out_buttons);
 bool mangohudClientCfgGetInt(const char* mod_id, const char* key, int32_t default_val, int32_t* out_val);
 bool mangohudClientCfgSetInt(const char* mod_id, const char* key, int32_t val);
 
+/// Reads/writes [modules] flags (MANGOHUD_LFS_MOD_*) in sdmc:/kaihen/config/kaihen.ini.
+bool mangohudClientGetLayeredFsModules(uint32_t* out_mask);
+bool mangohudClientSetLayeredFsModules(uint32_t mask);
+
 /// Enumerates all running kaiHEN plugins exposing KaihenPluginSettings.
 int  mangohudClientListKaihenPlugins(OunceBridgedPlugin* out_plugins, int max_plugins);
 

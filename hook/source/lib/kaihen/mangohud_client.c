@@ -155,6 +155,25 @@ bool mangohudClientCfgSetInt(const char* mod_id, const char* key, int32_t val) {
     return R_SUCCEEDED(serviceDispatchIn(&s_Plugin, MangoHudCmd_CfgSetInt, req));
 }
 
+bool mangohudClientGetLayeredFsModules(uint32_t* out_mask) {
+    if (!out_mask)
+        return false;
+    *out_mask = 0;
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    uint32_t mask = 0;
+    if (R_FAILED(serviceDispatchOut(&s_Plugin, MangoHudCmd_LayeredFsGetModules, mask)))
+        return false;
+    *out_mask = mask;
+    return true;
+}
+
+bool mangohudClientSetLayeredFsModules(uint32_t mask) {
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    return R_SUCCEEDED(serviceDispatchIn(&s_Plugin, MangoHudCmd_LayeredFsSetModules, mask));
+}
+
 int mangohudClientListKaihenPlugins(OunceBridgedPlugin* out_plugins, int max_plugins) {
     if (!out_plugins || max_plugins <= 0)
         return 0;

@@ -4,7 +4,7 @@
 //   - Standalone config (int/bool/float) & Console log ring buffer (no plugin)
 //   - Always-on HUD canvas API (api->hud) driven by MangoHud example module
 //   - External C sample_mod.c + Dear ImGui 1.91.8 + Karla Base Hub rasterizer
-#include "../../include/libinject.h"
+#include "../../include/libinject.hpp"
 #include "../../hook/source/program/overlay_host.hpp"
 #include "../../hook/source/program/builtin_mods.hpp"
 
@@ -107,6 +107,22 @@ void testStandaloneNoPluginMode() {
     ounce_overlay::hostShutdown();
 }
 
+struct CppWrapperMod : public libinject::Module {
+    libinject::ConfigVar<bool>  enabled{"cpp_mod", "enabled", true};
+    libinject::ConfigVar<float> scale{"cpp_mod", "scale", 1.5f};
+    int inits = 0;
+    int draws = 0;
+    void onInit(const LibInjectApi* api) override {
+        ++inits;
+        api->sys.log("cpp_mod", "C++ header-only wrapper init");
+    }
+    void onDrawMenu(const LibInjectApi* api) override {
+        ++draws;
+        enabled.checkbox(api, "Enable C++ Wrapper Feature");
+        scale.slider(api, "Scale", 0.5f, 3.0f, "%.1fx");
+    }
+};
+
 } // namespace
 
 int main() {
@@ -161,7 +177,18 @@ int main() {
 
     // Register external C sample_mod via ounceOverlayModMain().
     ounceOverlayModMain(api);
-    assert(api->get_entry_count() == 6);
+
+    // Register C++ header-only wrapper module (include/libinject.hpp).
+    CppWrapperMod cpp_mod;
+    const int32_t cpp_h = libinject::detail::registerModuleInstance(
+        api, &cpp_mod, "cpp_mod", "C++ Mod", "1.0", "SDK", OUNCE_ENTRY_HAS_MENU, 55);
+    assert(cpp_h >= 0);
+    assert(cpp_mod.inits == 1);
+    assert(cpp_mod.enabled.get(api) == true);
+    assert(cpp_mod.scale.get(api) > 1.49f && cpp_mod.scale.get(api) < 1.51f);
+
+    // Built-ins (4) + probe (1) + sample_mod (1) + cpp_mod (1) = 7 modules.
+    assert(api->get_entry_count() == 7);
 
     // Duplicate ID rejected.
     OunceOverlayEntryDesc dup{};
@@ -216,13 +243,14 @@ int main() {
     assert(probe.opens == 1);
     assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
 
-    // Switch through all 6 tabs via ZR and render every tab cleanly under ASan/UBSan!
-    for (int step = 0; step < 6; ++step) {
+    // Switch through all 7 tabs via ZR and render every tab cleanly under ASan/UBSan!
+    for (int step = 0; step < 7; ++step) {
         ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_ZR, 1.0f / 60.0f);
         assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
         ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
         assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
     }
+    assert(cpp_mod.draws >= 1);
 
     size_t non_bg = 0;
     for (size_t i = 0; i < hub_rgb.size(); i += 3) {
@@ -231,20 +259,54 @@ int main() {
     }
     assert(non_bg > 50000);
 
-    // Verify Console ring buffer captured startup logs from probe, mangohud, and sample_mod.
-    assert(api->sys.get_log_count() >= 3);
-
-    // Press B to close Base Hub.
+    // Test Tesla Left-Drawer layout + drill-in + B pop-back + close!
+    ounce_overlay::hostSetLayout(ounce_overlay::HubLayout::TeslaDrawer);
+    int dw = 0, dh = 0;
+    bool left_anchor = false;
+    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &dw, &dh, &left_anchor));
+    assert(dw == ounce_overlay::kDrawerW && dh == ounce_overlay::kDrawerH && left_anchor);
+    // First B pops back from module detail to root drawer list (stays open).
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_B, 1.0f / 60.0f);
+    assert(api->is_overlay_open());
+    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &dw, &dh, &left_anchor));
+    // Release B, then second B closes drawer completely.
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
     ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_B, 1.0f / 60.0f);
     assert(!api->is_overlay_open());
     assert(probe.closes == 1);
 
+    // Test configurable Tesla key_combo (L + DDOWN + RS) + live rebind!
+    ounce_overlay::hostSetToggleCombo(OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK);
+    char combo_name[48];
+    ounce_overlay::hostFormatCombo(ounce_overlay::hostGetToggleCombo(), combo_name, sizeof(combo_name));
+    assert(std::strcmp(combo_name, "L+RS+DDOWN") == 0);
+    // Old + & - should no longer open it.
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_PLUS | OUNCE_BTN_MINUS, 1.0f / 60.0f);
+    assert(!api->is_overlay_open());
+    // New Tesla combo opens it!
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK, 1.0f / 60.0f);
+    assert(api->is_overlay_open());
+    // Live rebind to ZL + ZR.
+    ounce_overlay::hostStartComboRebind();
+    assert(ounce_overlay::hostIsRebindingCombo());
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f); // release previous buttons
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_ZL | OUNCE_BTN_ZR, 1.0f / 60.0f);
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f); // release commits
+    assert(!ounce_overlay::hostIsRebindingCombo());
+    assert(ounce_overlay::hostGetToggleCombo() == (OUNCE_BTN_ZL | OUNCE_BTN_ZR));
+    api->set_overlay_open(false);
+
+    // Verify Console ring buffer captured startup logs from probe, mangohud, sample_mod, cpp_mod.
+    assert(api->sys.get_log_count() >= 4);
+
     // Unregister probe -> fires on_shutdown.
     api->unregister_entry(probe_h);
     assert(probe.shutdowns == 1);
+    api->unregister_entry(cpp_h);
 
     ounce_overlay::hostShutdown();
-    std::printf("PASS: libinject API + HUD canvas (%zu px) + Dear ImGui Base Hub (%zu px)\n",
+    std::printf("PASS: libinject API + libinject.hpp + HUD (%zu px) + CET Hub (%zu px) + Tesla Drawer + Rebind\n",
                 hud_lit, non_bg);
     return 0;
 }

@@ -12,14 +12,20 @@ extern "C" {
 #define MANGOHUD_SERVICE_NAME "mnghud"
 
 typedef enum MangoHudCmd {
-    MangoHudCmd_SubmitFrame  = 1,
-    MangoHudCmd_GetTelemetry = 2,
-    MangoHudCmd_ResetSession = 3,
-    MangoHudCmd_LogText      = 4,
-    MangoHudCmd_GetButtons   = 5,
-    MangoHudCmd_CfgGetInt    = 6,
-    MangoHudCmd_CfgSetInt    = 7,
+    MangoHudCmd_SubmitFrame         = 1,
+    MangoHudCmd_GetTelemetry        = 2,
+    MangoHudCmd_ResetSession        = 3,
+    MangoHudCmd_LogText             = 4,
+    MangoHudCmd_GetButtons          = 5,
+    MangoHudCmd_CfgGetInt           = 6,
+    MangoHudCmd_CfgSetInt           = 7,
+    MangoHudCmd_LayeredFsGetModules = 8,
+    MangoHudCmd_LayeredFsSetModules = 9,
 } MangoHudCmd;
+
+#define MANGOHUD_LFS_MOD_ATTACH    (1u << 0) ///< [modules] attach in kaihen.ini
+#define MANGOHUD_LFS_MOD_LIBINJECT (1u << 1) ///< [modules] libinject in kaihen.ini
+#define MANGOHUD_LFS_MOD_DROPIN    (1u << 2) ///< [modules] dropin in kaihen.ini
 
 typedef struct MangoHudCfgReq {
     char    mod_id[24];

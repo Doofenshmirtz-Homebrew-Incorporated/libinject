@@ -64,8 +64,11 @@ struct PluginPanelState {
         { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
     };
     int count = 4;
+    int plugin_count = 4;
     int selected = 0;
     bool live = false;
+    bool has_lfs = false;
+    uint32_t lfs_mask = 0;
     char status[128] = {};
 
     void loadFromFile() {
@@ -108,8 +111,21 @@ struct PluginPanelState {
                         items[got++] = s;
                 }
                 if (got > 0) {
+                    plugin_count = got;
                     count = got;
                     live = true;
+                    uint32_t mask = 0;
+                    if (R_SUCCEEDED(serviceDispatchOut(plugin, MangoHudCmd_LayeredFsGetModules, mask)) &&
+                        count + 3 <= kMaxSettings) {
+                        has_lfs = true;
+                        lfs_mask = mask;
+                        items[count++] = { "_lfs_libinject", "LFS Auto-Inject libinject", KaihenPluginSetting_Bool,
+                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_LIBINJECT) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+                        items[count++] = { "_lfs_dropin",    "LFS /kaihen/modules/*.nso", KaihenPluginSetting_Bool,
+                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_DROPIN) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+                        items[count++] = { "_lfs_attach",    "LFS kaiHEN attach (NS2)",   KaihenPluginSetting_Bool,
+                                           static_cast<u8>((mask & MANGOHUD_LFS_MOD_ATTACH) ? 1 : 0), 0, 1, 1, {0, 0, 0} };
+                    }
                     std::snprintf(status, sizeof(status), "Connected to mangohud.nso (live)");
                     return;
                 }
@@ -122,6 +138,23 @@ struct PluginPanelState {
     void toggleIndex(int idx, Service* plugin, bool has_plugin) {
         if (idx < 0 || idx >= count) return;
         const u8 next_val = items[idx].value ? 0 : 1;
+        if (has_plugin && live && has_lfs && idx >= plugin_count) {
+            uint32_t bit = 0;
+            if (std::strcmp(items[idx].key, "_lfs_libinject") == 0) bit = MANGOHUD_LFS_MOD_LIBINJECT;
+            else if (std::strcmp(items[idx].key, "_lfs_dropin") == 0) bit = MANGOHUD_LFS_MOD_DROPIN;
+            else if (std::strcmp(items[idx].key, "_lfs_attach") == 0) bit = MANGOHUD_LFS_MOD_ATTACH;
+            const uint32_t next_mask = next_val ? (lfs_mask | bit) : (lfs_mask & ~bit);
+            const Result rc = serviceDispatchIn(plugin, MangoHudCmd_LayeredFsSetModules, next_mask);
+            if (R_SUCCEEDED(rc)) {
+                lfs_mask = next_mask;
+                items[idx].value = next_val;
+                std::snprintf(status, sizeof(status), "%s -> %s (kaihen.ini)",
+                              items[idx].label, next_val ? "ON" : "OFF");
+            } else {
+                std::snprintf(status, sizeof(status), "kaihen.ini save failed (0x%x)", rc);
+            }
+            return;
+        }
         if (has_plugin && live) {
             KaihenPluginSettingRequest req{};
             std::strncpy(req.key, items[idx].key, sizeof(req.key) - 1);
@@ -152,7 +185,7 @@ struct PluginPanelState {
 
     void renderUi(bool focused, float screen_w, float screen_h) const {
         const float w = 440.0f;
-        const float h = 220.0f;
+        const float h = has_lfs ? 280.0f : 220.0f;
         ImGui::SetNextWindowPos(ImVec2(screen_w - w - 24.0f, screen_h - h - 24.0f), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(focused ? 0.90f : 0.72f);

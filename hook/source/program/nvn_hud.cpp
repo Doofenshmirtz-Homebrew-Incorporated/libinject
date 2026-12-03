@@ -562,9 +562,17 @@ void nvnHudRender(void* queue, void* window, int texture_index,
 
     const bool draw_hud = want_hud && hud_w > 0 && hud_h > 0 &&
                           tex_w >= hud_w + kMargin && tex_h >= hud_h + kMargin;
+    int hub_w = ounce_overlay::kHubW;
+    int hub_h = ounce_overlay::kHubH;
+    bool hub_left_anchor = false;
     bool draw_hub = false;
-    if (want_hub && tex_w >= ounce_overlay::kHubW + kMargin && tex_h >= ounce_overlay::kHubH + kMargin)
-        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb);
+    if (want_hub) {
+        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_left_anchor);
+        if (draw_hub && (hub_w <= 0 || hub_h <= 0 ||
+                         tex_w < hub_w + kMargin || tex_h < hub_h + kMargin)) {
+            draw_hub = false;
+        }
+    }
 
     if (!draw_hud && !draw_hub)
         return;
@@ -576,8 +584,8 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     if (hud_corner == OUNCE_HUD_BOTTOM_LEFT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
         hy = tex_h - hud_h - kMargin;
 
-    const int mx = (tex_w - ounce_overlay::kHubW) / 2;
-    const int my = (tex_h - ounce_overlay::kHubH) / 2;
+    const int mx = hub_left_anchor ? kMargin : (tex_w - hub_w) / 2;
+    const int my = (tex_h - hub_h) / 2;
 
     if (pack == PixelPacking::RGBA16F) {
         // 8-Bpp HDR path: submit in two half-height strips so existing staging slots suffice.
@@ -585,7 +593,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
             blitPanelFp16Strips(queue, dst_tex, hud_off, cmd_off, g_hud_rgb, hud_w, hud_h, hx, hy);
         if (draw_hub)
             blitPanelFp16Strips(queue, dst_tex, hub_off, cmd_off, g_hub_rgb,
-                                ounce_overlay::kHubW, ounce_overlay::kHubH, mx, my);
+                                hub_w, hub_h, mx, my);
         return;
     }
 
@@ -597,7 +605,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     if (draw_hub) {
         packRgbToStaging32(g_hub_rgb,
                            reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
-                           ounce_overlay::kHubW * ounce_overlay::kHubH, pack);
+                           hub_w * hub_h, pack);
     }
 
     __asm__ volatile("dsb sy" ::: "memory");
@@ -615,7 +623,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     }
 
     if (draw_hub) {
-        const NVNcopyRegion hub_region = { mx, my, 0, ounce_overlay::kHubW, ounce_overlay::kHubH, 1 };
+        const NVNcopyRegion hub_region = { mx, my, 0, hub_w, hub_h, 1 };
         g_nvn.commandBufferCopyBufferToTexture(
             g_cmdbuf_obj, g_pool_gpu_addr + hub_off, dst_tex, nullptr, &hub_region, kNvnCopyFlagsNone);
     }

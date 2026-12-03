@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "builtin_mods.hpp"
+#include "overlay_host.hpp"
 #include "../modules/mangohud_mod.hpp"
 #if defined(__SWITCH2__)
 #include "../lib/kaihen/mangohud_client.h"
@@ -151,22 +152,100 @@ void inspectorOnDrawEntry(const OunceOverlayApi* api, void*) {
 }
 
 // ============================================================================
-// 4. Overlay Settings Tab
+// 4. Overlay Settings Tab (Layout, Hotkey Rebind, LayeredFS Auto-Inject)
 // ============================================================================
 
+#if defined(__SWITCH2__)
+bool     g_lfs_loaded = false;
+bool     g_lfs_available = false;
+uint32_t g_lfs_mask = 0;
+char     g_lfs_status[64] = "";
+
+void refreshLayeredFsModules() {
+    g_lfs_loaded = true;
+    g_lfs_available = mangohudClientGetLayeredFsModules(&g_lfs_mask);
+    if (!g_lfs_available)
+        std::snprintf(g_lfs_status, sizeof(g_lfs_status), "Requires mangohud.nso plugin");
+    else
+        g_lfs_status[0] = '\0';
+}
+
+void overlaySettingsOnOpen(const OunceOverlayApi*, void*) {
+    refreshLayeredFsModules();
+}
+#endif
+
 void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
-    api->ui.text("libinject API v%u", api->abi_version);
-    api->ui.text("Registered Modules: %u / %u",
-                 api->get_entry_count(), OUNCE_OVERLAY_MAX_ENTRIES);
+    api->ui.text("libinject API v%u  (%u / %u modules)",
+                 api->abi_version, api->get_entry_count(), OUNCE_OVERLAY_MAX_ENTRIES);
+
+    // Layout mode: CET 2-Pane Hub vs Tesla Left-Drawer.
+    static constexpr const char* kLayouts[] = {"CET 2-Pane Hub", "Tesla Left-Drawer"};
+    int layout_idx = static_cast<int>(hostGetLayout());
+    if (api->ui.combo("Layout", &layout_idx, kLayouts, 2))
+        hostSetLayout(layout_idx == 1 ? HubLayout::TeslaDrawer : HubLayout::CetTwoPane);
+
+    // Configurable hotkey combo + Tesla-style presets + live recorder.
+    char combo_str[48];
+    hostFormatCombo(hostGetToggleCombo(), combo_str, sizeof(combo_str));
+    api->ui.text("Open/Close Hotkey: %s", combo_str);
+    if (hostIsRebindingCombo()) {
+        api->ui.text_colored(0.95f, 0.80f, 0.25f, 1.0f, "Hold 2+ buttons, then release...");
+    } else {
+        if (api->ui.small_button("Rebind..."))
+            hostStartComboRebind();
+        api->ui.same_line(0.0f, 6.0f);
+        if (api->ui.small_button("L+DDOWN+RS"))
+            hostSetToggleCombo(OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK);
+        api->ui.same_line(0.0f, 6.0f);
+        if (api->ui.small_button("L+R+DDOWN"))
+            hostSetToggleCombo(OUNCE_BTN_L | OUNCE_BTN_R | OUNCE_BTN_DOWN);
+        api->ui.same_line(0.0f, 6.0f);
+        if (api->ui.small_button("+ & -"))
+            hostSetToggleCombo(OUNCE_BTN_PLUS | OUNCE_BTN_MINUS);
+    }
+
+#if defined(__SWITCH2__)
     api->ui.separator();
-    api->ui.text_disabled("Controls:");
-    api->ui.text("  + and - together : Open / Close Hub");
-    api->ui.text("  ZL / ZR          : Switch Module Tab");
-    api->ui.text("  D-Pad + A        : Navigate & Toggle");
-    api->ui.text("  B                : Close Hub");
+    if (api->ui.collapsing_header("LayeredFS Auto-Inject (kaihen.ini)", true)) {
+        if (!g_lfs_loaded)
+            refreshLayeredFsModules();
+        if (!g_lfs_available) {
+            api->ui.text_disabled("%s", g_lfs_status);
+        } else {
+            bool mod_libinject = (g_lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) != 0;
+            bool mod_dropin    = (g_lfs_mask & MANGOHUD_LFS_MOD_DROPIN) != 0;
+            bool mod_attach    = (g_lfs_mask & MANGOHUD_LFS_MOD_ATTACH) != 0;
+            bool changed = false;
+            if (api->ui.checkbox("Auto-inject libinject (all 64-bit games)", &mod_libinject))
+                changed = true;
+            if (api->ui.checkbox("Auto-inject /kaihen/modules/*.nso", &mod_dropin))
+                changed = true;
+            if (api->ui.checkbox("kaiHEN attach module (Switch 2)", &mod_attach))
+                changed = true;
+            if (changed) {
+                uint32_t next = 0;
+                if (mod_attach)    next |= MANGOHUD_LFS_MOD_ATTACH;
+                if (mod_libinject) next |= MANGOHUD_LFS_MOD_LIBINJECT;
+                if (mod_dropin)    next |= MANGOHUD_LFS_MOD_DROPIN;
+                if (mangohudClientSetLayeredFsModules(next)) {
+                    g_lfs_mask = next;
+                    std::snprintf(g_lfs_status, sizeof(g_lfs_status), "Saved kaihen.ini (reboot to apply)");
+                } else {
+                    std::snprintf(g_lfs_status, sizeof(g_lfs_status), "Failed to write kaihen.ini");
+                }
+            }
+            if (g_lfs_status[0])
+                api->ui.text_disabled("%s", g_lfs_status);
+            else
+                api->ui.text_disabled("Applies on next HEN boot; overrides go in [game.<id>].");
+        }
+    }
+#endif
+
     api->ui.separator();
-    api->ui.text_disabled("External modules attach without a kaiHEN plugin via:");
-    api->ui.text("  libinjectGetApi(%u)", LIBINJECT_ABI_VERSION);
+    api->ui.text_disabled("Drop-in exlaunch mods: /kaihen/modules/*.nso");
+    api->ui.text_disabled("SDK headers: include/libinject.h & libinject.hpp");
     api->ui.spacing();
     if (api->ui.button("Close Overlay", -1.0f, 0.0f))
         api->set_overlay_open(false);
@@ -233,6 +312,9 @@ void registerBuiltinEntries(const OunceOverlayApi* api, bool include_kaihen_plug
         d.author        = "libinject";
         d.flags         = OUNCE_ENTRY_HAS_MENU;
         d.sort_order    = 100;
+#if defined(__SWITCH2__)
+        d.on_overlay_open = overlaySettingsOnOpen;
+#endif
         d.on_draw_entry = overlaySettingsOnDrawEntry;
         api->register_entry(&d);
     }
