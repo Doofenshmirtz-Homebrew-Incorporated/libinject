@@ -32,7 +32,13 @@ public:
 
     /// Draws the Dear ImGui game picker panel inside the given rect.
     /// Returns clicked row index (>= 0) on mouse click, else -1.
-    int renderUi(float x, float y, float w, float h, bool focused) const;
+    /// Optionally reports the mouse-hovered row index and screen Y coordinates
+    /// of the hovered/selected rows for anchoring info popups.
+    int renderUi(float x, float y, float w, float h, bool focused,
+                 bool allow_mouse_hover = false,
+                 int* out_hovered = nullptr,
+                 float* out_hovered_y = nullptr,
+                 float* out_selected_y = nullptr) const;
 
 private:
     GameEntry m_entries[kMaxGames] = {};

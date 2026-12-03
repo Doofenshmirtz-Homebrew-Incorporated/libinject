@@ -242,8 +242,16 @@ bool GamePicker::toggle(size_t index) {
     return false;
 }
 
-int GamePicker::renderUi(float x, float y, float w, float h, bool focused) const {
+int GamePicker::renderUi(float x, float y, float w, float h, bool focused,
+                         bool allow_mouse_hover,
+                         int* out_hovered,
+                         float* out_hovered_y,
+                         float* out_selected_y) const {
     int clicked = -1;
+    if (out_hovered) *out_hovered = -1;
+    if (out_hovered_y) *out_hovered_y = y + 48.0f;
+    if (out_selected_y) *out_selected_y = y + 48.0f;
+
     ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
@@ -281,7 +289,12 @@ int GamePicker::renderUi(float x, float y, float w, float h, bool focused) const
                                   i);
                     if (ImGui::Selectable(line, is_sel))
                         clicked = static_cast<int>(i);
+                    if (allow_mouse_hover && ImGui::IsItemHovered()) {
+                        if (out_hovered) *out_hovered = static_cast<int>(i);
+                        if (out_hovered_y) *out_hovered_y = ImGui::GetItemRectMin().y;
+                    }
                     if (is_sel) {
+                        if (out_selected_y) *out_selected_y = ImGui::GetItemRectMin().y;
                         ImGui::SetScrollHereY(0.5f);
                         ImGui::PopStyleColor();
                     }
