@@ -142,8 +142,8 @@ What's in the API (`LIBINJECT_ABI_VERSION == 2`):
 - `api->hud.*`: text, boxes, lines and graphs drawn onto the game's swapchain.
   Set `OUNCE_ENTRY_HAS_HUD` and implement `on_draw_hud`.
 - `api->cfg.get_*/set_*`: `int`/`bool`/`float` keys. Stored in memory, and
-  saved to `sdmc:/kaihen/overlay/config/<mod_id>.ini` when `mangohud.nso` is
-  running.
+  saved to `sdmc:/kaihen/config/<mod_id>.ini` when `mangohud.nso` is
+  running (logs go to `sdmc:/kaihen/logs/`).
 - `api->sys.log`: writes to the Console tab (last 128 lines).
 - `api->hook.*`: symbol lookup and code patching.
 

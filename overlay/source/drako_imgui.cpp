@@ -20,7 +20,7 @@ uint32_t alignUp(uint32_t v, uint32_t align) {
 }
 
 void debugLog(const char* msg) {
-    std::FILE* f = std::fopen("sdmc:/kaihen/logs/mangohud-overlay.log", "a");
+    std::FILE* f = std::fopen("sdmc:/kaihen/logs/libinject-manager.log", "a");
     if (f) {
         std::fputs(msg, f);
         std::fputc('\n', f);

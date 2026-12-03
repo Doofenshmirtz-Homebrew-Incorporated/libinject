@@ -50,7 +50,7 @@ uint32_t mangohudClientGetTelemetry(MangoHudTelemetry* out);
 /// Reads the current combined controller button bitmask from mangohud.nso.
 uint32_t mangohudClientGetButtons(uint64_t* out_buttons);
 
-/// Reads/writes a persisted integer config key in sdmc:/kaihen/overlay/config/<mod_id>.ini.
+/// Reads/writes a persisted integer config key in sdmc:/kaihen/config/<mod_id>.ini.
 bool mangohudClientCfgGetInt(const char* mod_id, const char* key, int32_t default_val, int32_t* out_val);
 bool mangohudClientCfgSetInt(const char* mod_id, const char* key, int32_t val);
 

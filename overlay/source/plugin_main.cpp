@@ -2,7 +2,7 @@
 // Resident kaiHEN plugin (/kaihen/plugins/mangohud.nso).
 // Receives MangoHudFrameSample messages from the exlaunch-ounce subsdk9 hook,
 // polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
-// (Settings -> Plugins -> MangoHud) persisted to sdmc:/kaihen/mangohud-plugin.cfg.
+// (Settings -> Plugins -> MangoHud) persisted to sdmc:/kaihen/config/mangohud-plugin.cfg.
 #include "../../common/mangohud_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
 #include "telemetry.hpp"
@@ -24,7 +24,8 @@ void __appExit(void) {}
 
 namespace {
 
-constexpr const char* kConfigPath = "/kaihen/mangohud-plugin.cfg";
+constexpr const char* kConfigPath       = "/kaihen/config/mangohud-plugin.cfg";
+constexpr const char* kLegacyConfigPath = "/kaihen/mangohud-plugin.cfg";
 
 enum SettingIndex {
     Set_Enabled   = 0,
@@ -54,17 +55,32 @@ struct PluginContext {
     KaihenPluginSettingsTable settings_table{};
 };
 
+// Static scratch buffers protected by ctx->lock (PluginService worker thread
+// has a 16 KiB stack — never allocate multi-KiB buffers or FS_MAX_PATH arrays
+// on stack inside IPC handlers).
+char g_cfg_inbuf[1024];
+char g_cfg_outbuf[1280];
+char g_ini_inbuf[8192];
+char g_ini_outbuf[8448];
+char g_fs_path[FS_MAX_PATH];
+
+const char* setFsPath(const char* src) {
+    std::memset(g_fs_path, 0, sizeof(g_fs_path));
+    if (src)
+        std::strncpy(g_fs_path, src, sizeof(g_fs_path) - 1);
+    return g_fs_path;
+}
+
+__attribute__((noinline))
 void logPlugin(PluginContext* ctx, const char* msg) {
     if (!ctx || !ctx->sd_ok || !ctx->settings[Set_Logging].value) return;
-    char dir1[FS_MAX_PATH] = "/kaihen";
-    char dir2[FS_MAX_PATH] = "/kaihen/logs";
-    fsFsCreateDirectory(&ctx->sd, dir1);
-    fsFsCreateDirectory(&ctx->sd, dir2);
-    char path[FS_MAX_PATH] = "/kaihen/logs/mangohud-plugin.log";
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/logs"));
+    setFsPath("/kaihen/logs/mangohud-plugin.log");
     FsFile f{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
-        fsFsCreateFile(&ctx->sd, path, 0, 0);
-        if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write | FsOpenMode_Append, &f)))
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
+        fsFsCreateFile(&ctx->sd, g_fs_path, 0, 0);
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write | FsOpenMode_Append, &f)))
             return;
     }
     s64 sz = 0;
@@ -74,10 +90,11 @@ void logPlugin(PluginContext* ctx, const char* msg) {
     fsFileClose(&f);
 }
 
+__attribute__((noinline))
 void saveConfig(PluginContext* ctx) {
     if (!ctx || !ctx->sd_ok) return;
-    char dir1[FS_MAX_PATH] = "/kaihen";
-    fsFsCreateDirectory(&ctx->sd, dir1);
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/config"));
 
     char buf[256];
     const int n = std::snprintf(
@@ -89,28 +106,30 @@ void saveConfig(PluginContext* ctx) {
         static_cast<unsigned>(ctx->settings[Set_ViOverlay].value));
     if (n <= 0) return;
 
-    char path[FS_MAX_PATH] = {};
-    std::strncpy(path, kConfigPath, sizeof(path) - 1);
-    fsFsDeleteFile(&ctx->sd, path);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, path, static_cast<s64>(n), 0)))
+    setFsPath(kConfigPath);
+    fsFsDeleteFile(&ctx->sd, g_fs_path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(n), 0)))
         return;
 
     FsFile f{};
-    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &f))) {
+    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &f))) {
         fsFileWrite(&f, 0, buf, static_cast<size_t>(n), FsWriteOption_Flush);
         fsFileClose(&f);
     }
 }
 
+__attribute__((noinline))
 void loadConfig(PluginContext* ctx) {
     if (!ctx || !ctx->sd_ok) return;
-    char path[FS_MAX_PATH] = {};
-    std::strncpy(path, kConfigPath, sizeof(path) - 1);
 
     FsFile f{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &f))) {
-        saveConfig(ctx);
-        return;
+    bool migrated = false;
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kConfigPath), FsOpenMode_Read, &f))) {
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath), FsOpenMode_Read, &f))) {
+            saveConfig(ctx);
+            return;
+        }
+        migrated = true;
     }
     char buf[512] = {};
     u64 got = 0;
@@ -137,6 +156,8 @@ void loadConfig(PluginContext* ctx) {
         if (!nl) break;
         p = nl + 1;
     }
+    if (migrated)
+        saveConfig(ctx);
 }
 
 void sanitizeId(const char* src, char* dst, size_t dst_sz) {
@@ -150,20 +171,16 @@ void sanitizeId(const char* src, char* dst, size_t dst_sz) {
     dst[j] = '\0';
 }
 
-// Static scratch buffers protected by ctx->lock (PluginService worker thread
-// has a 16 KiB stack — never allocate multi-KiB buffers or FS_MAX_PATH arrays
-// on stack inside IPC handlers).
-char g_cfg_inbuf[1024];
-char g_cfg_outbuf[1280];
-char g_ini_inbuf[8192];
-char g_ini_outbuf[8448];
-char g_fs_path[FS_MAX_PATH];
-
-const char* setFsPath(const char* src) {
+__attribute__((noinline))
+void formatModCfgPath(const char* safe_mod, bool legacy) {
     std::memset(g_fs_path, 0, sizeof(g_fs_path));
-    if (src)
-        std::strncpy(g_fs_path, src, sizeof(g_fs_path) - 1);
-    return g_fs_path;
+    if (legacy) {
+        std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    } else if (std::strcmp(safe_mod, "kaihen") == 0) {
+        std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/config/mod_kaihen.ini");
+    } else {
+        std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/config/%s.ini", safe_mod);
+    }
 }
 
 __attribute__((noinline))
@@ -175,11 +192,13 @@ bool modCfgGetInt(PluginContext* ctx, const char* mod_id, const char* key,
     sanitizeId(mod_id, safe_mod, sizeof(safe_mod));
     if (!safe_mod[0]) return false;
 
-    std::memset(g_fs_path, 0, sizeof(g_fs_path));
-    std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    formatModCfgPath(safe_mod, false);
     FsFile f{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &f)))
-        return false;
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &f))) {
+        formatModCfgPath(safe_mod, true);
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &f)))
+            return false;
+    }
 
     std::memset(g_cfg_inbuf, 0, sizeof(g_cfg_inbuf));
     u64 got = 0;
@@ -217,16 +236,23 @@ bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32
     if (!safe_mod[0] || !safe_key[0]) return false;
 
     fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
-    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/overlay"));
-    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/overlay/config"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/config"));
 
-    std::memset(g_fs_path, 0, sizeof(g_fs_path));
-    std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    formatModCfgPath(safe_mod, false);
 
     // Read existing lines (up to 1 KiB), update matching key or append.
     std::memset(g_cfg_inbuf, 0, sizeof(g_cfg_inbuf));
     FsFile rf{};
-    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &rf))) {
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &rf))) {
+        formatModCfgPath(safe_mod, true);
+        if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &rf))) {
+            u64 got = 0;
+            if (R_SUCCEEDED(fsFileRead(&rf, 0, g_cfg_inbuf, sizeof(g_cfg_inbuf) - 1, FsReadOption_None, &got)))
+                g_cfg_inbuf[got] = '\0';
+            fsFileClose(&rf);
+        }
+        formatModCfgPath(safe_mod, false);
+    } else {
         u64 got = 0;
         if (R_SUCCEEDED(fsFileRead(&rf, 0, g_cfg_inbuf, sizeof(g_cfg_inbuf) - 1, FsReadOption_None, &got)))
             g_cfg_inbuf[got] = '\0';

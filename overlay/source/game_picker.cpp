@@ -16,7 +16,7 @@ namespace mangohud {
 
 namespace {
 
-constexpr const char* kSourceSubsdkPath = "sdmc:/kaihen/mangohud/subsdk9";
+constexpr const char* kSourceSubsdkPath = "sdmc:/kaihen/libinject/subsdk9";
 
 bool writeEmbeddedSubsdk(const char* dst_path) {
     const size_t sz = static_cast<size_t>(g_embedded_subsdk9_end - g_embedded_subsdk9);
@@ -217,7 +217,7 @@ bool GamePicker::toggle(size_t index) {
     }
 
     // Always write the embedded subsdk9 bundled inside mangohud-overlay.nro so
-    // an older copy left at sdmc:/kaihen/mangohud/subsdk9 can never shadow it.
+    // an older copy left at sdmc:/kaihen/libinject/subsdk9 can never shadow it.
     (void)kSourceSubsdkPath;
     (void)copyFile;
     const bool ok1 = installSubsdkForId(e.program_id);

@@ -20,7 +20,7 @@ public:
     /// Scans installed titles via ns and checks which have MangoHud subsdk9 installed.
     void refresh();
 
-    /// Copies or removes sdmc:/kaihen/mangohud/subsdk9 for entries[index].
+    /// Copies or removes sdmc:/kaihen/libinject/subsdk9 for entries[index].
     /// Returns true on success and updates status_line().
     bool toggle(size_t index);
 

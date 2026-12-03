@@ -40,9 +40,7 @@ constexpr uint32_t kHeight = 720;
 
 constexpr const char* kModulesDir     = "sdmc:/kaihen/modules";
 constexpr const char* kKaihenIniPath  = "sdmc:/kaihen/config/kaihen.ini";
-constexpr const char* kPluginCfgPath  = "sdmc:/kaihen/mangohud-plugin.cfg";
 constexpr const char* kSubsdkPrimary  = "sdmc:/kaihen/libinject/subsdk9";
-constexpr const char* kSubsdkLegacy   = "sdmc:/kaihen/mangohud/subsdk9";
 
 bool connectPlugin(Service* out_plugin) {
     Service ro{};
@@ -73,11 +71,8 @@ bool writeBytesToFile(const char* path, const uint8_t* data, size_t size) {
 bool syncRuntimeSubsdk9() {
     mkdir("sdmc:/kaihen", 0777);
     mkdir("sdmc:/kaihen/libinject", 0777);
-    mkdir("sdmc:/kaihen/mangohud", 0777);
     const size_t sz = static_cast<size_t>(g_embedded_subsdk9_end - g_embedded_subsdk9);
-    const bool ok1 = writeBytesToFile(kSubsdkPrimary, g_embedded_subsdk9, sz);
-    const bool ok2 = writeBytesToFile(kSubsdkLegacy,  g_embedded_subsdk9, sz);
-    return ok1 || ok2;
+    return writeBytesToFile(kSubsdkPrimary, g_embedded_subsdk9, sz);
 }
 
 // --- Standalone kaihen.ini [modules] reader/writer (works even with zero plugins) ---
@@ -554,9 +549,9 @@ struct RuntimeSettingsPanel {
 int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
-    (void)kPluginCfgPath;
 
     mkdir("sdmc:/kaihen", 0777);
+    mkdir("sdmc:/kaihen/config", 0777);
     mkdir("sdmc:/kaihen/logs", 0777);
     syncRuntimeSubsdk9();
 

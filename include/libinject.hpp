@@ -33,7 +33,7 @@
 namespace libinject {
 
 /// Persisted typed configuration variable backed by api->cfg (works standalone
-/// in-memory and auto-persists to sdmc:/kaihen/overlay/config/<mod_id>.ini
+/// in-memory and auto-persists to sdmc:/kaihen/config/<mod_id>.ini
 /// when the helper plugin is present).
 template <typename T>
 class ConfigVar;
