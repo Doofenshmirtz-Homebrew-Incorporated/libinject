@@ -557,12 +557,14 @@ void pollPluginMouse(PluginContext* ctx, MangoHudMouseState* out) {
             if (R_SUCCEEDED(hidGetNmouseStatesWithDelta(h, g_nmouse_samples, 16, &n)) && n > 0) {
                 const HidNmouseStateWithDelta& newest = g_nmouse_samples[0];
                 int32_t dx = 0, dy = 0, wy = 0;
-                for (size_t i = 0; i < n; ++i) {
-                    if (g_nmouse_samples[i].sampling_number <= ctx->last_nmouse_seq)
-                        break;
-                    dx += g_nmouse_samples[i].delta_x;
-                    dy += g_nmouse_samples[i].delta_y;
-                    wy += g_nmouse_samples[i].wheel_delta_y;
+                if (ctx->last_nmouse_seq != 0) {
+                    for (size_t i = 0; i < n; ++i) {
+                        if (g_nmouse_samples[i].sampling_number <= ctx->last_nmouse_seq)
+                            break;
+                        dx += g_nmouse_samples[i].delta_x;
+                        dy += g_nmouse_samples[i].delta_y;
+                        wy += g_nmouse_samples[i].wheel_delta_y;
+                    }
                 }
                 if (newest.sampling_number > ctx->last_nmouse_seq)
                     ctx->last_nmouse_seq = newest.sampling_number;
@@ -585,12 +587,14 @@ void pollPluginMouse(PluginContext* ctx, MangoHudMouseState* out) {
     if (mn > 0 && (g_usb_mouse_samples[0].attributes & HidMouseAttribute_IsConnected)) {
         const HidMouseState& newest = g_usb_mouse_samples[0];
         int32_t dx = 0, dy = 0, wy = 0;
-        for (size_t i = 0; i < mn; ++i) {
-            if (g_usb_mouse_samples[i].sampling_number <= ctx->last_usb_mouse_seq)
-                break;
-            dx += g_usb_mouse_samples[i].delta_x;
-            dy += g_usb_mouse_samples[i].delta_y;
-            wy += g_usb_mouse_samples[i].wheel_delta_y;
+        if (ctx->last_usb_mouse_seq != 0) {
+            for (size_t i = 0; i < mn; ++i) {
+                if (g_usb_mouse_samples[i].sampling_number <= ctx->last_usb_mouse_seq)
+                    break;
+                dx += g_usb_mouse_samples[i].delta_x;
+                dy += g_usb_mouse_samples[i].delta_y;
+                wy += g_usb_mouse_samples[i].wheel_delta_y;
+            }
         }
         if (newest.sampling_number > ctx->last_usb_mouse_seq)
             ctx->last_usb_mouse_seq = newest.sampling_number;

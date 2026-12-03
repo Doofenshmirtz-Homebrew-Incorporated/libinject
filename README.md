@@ -98,17 +98,16 @@ manager, open **Per-Game Hook Manager**, pick a game and press A. This copies
 ## Using it in game
 
 - `+` and `-` together (default, configurable in the **Overlay** tab — includes
-  Tesla presets like `L+DDOWN+RS` and a live button recorder): open/close the menu
-- **Layout**: switch between **CET 2-Pane Hub** (620×440 centered) and
-  **Tesla Left-Drawer** (380×600 left-anchored drill-in menu)
+  presets like `L+DDOWN+RS` and a live button recorder): open/close the 2-pane Hub
 - `ZL` / `ZR`: switch tabs
-- D-Pad + `A`: move and toggle
-- `B`: back (in Left-Drawer) or close
+- D-Pad + `A`: move, enter/exit tabs (`Right`/`Left`), and toggle
+- Mouse (Joy-Con 2 `nmouse` / USB): move cursor, click widgets, drag title bar to move, drag bottom-right corner to resize (sensitivity adjustable in **Overlay** tab)
+- `B`: cancel active widget or close
 
 Game input is blocked while the menu is open. Built-in tabs are **Overlays** (lists every
 loaded drop-in overlay with live HUD toggle and tab jump), **Console**, **Inspector**
-(loaded modules, swapchain info), **kaiHEN Plugins** and **Overlay** (hotkeys, layout,
-and LayeredFS settings). Any `.nso` enabled in `sdmc:/kaihen/modules/` adds its own tab and/or HUD layer.
+(loaded modules, swapchain info), **kaiHEN Plugins** and **Overlay** (size, UI scale,
+mouse sensitivity, hotkeys, and LayeredFS settings). Any `.nso` enabled in `sdmc:/kaihen/modules/` adds its own tab and/or HUD layer.
 
 ## Writing a module
 

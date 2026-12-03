@@ -6,6 +6,7 @@
 #include "imgui_internal.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -97,21 +98,18 @@ uint64_t       g_prev_buttons = 0;
 uint64_t       g_buttons_pressed = 0;
 float          g_last_dt = 1.0f / 60.0f;
 
-// Tesla-inspired configurable launch combo, layout & resize state (persisted via overlay.*).
+// Configurable launch combo, resize & scale state (persisted via overlay.*).
 constexpr uint64_t kDefaultToggleCombo = OUNCE_BTN_PLUS | OUNCE_BTN_MINUS;
 constexpr uint64_t kValidComboMask     = 0xFFFFULL;
 uint64_t       g_toggle_combo          = kDefaultToggleCombo;
-HubLayout      g_hub_layout            = HubLayout::CetTwoPane;
 int            g_hub_w                 = kHubW;
 int            g_hub_h                 = kHubH;
-int            g_drawer_w              = kDrawerW;
-int            g_drawer_h              = kDrawerH;
 int            g_ui_scale_pct          = 100;
 int            g_applied_scale_pct     = 0;
+int            g_mouse_sens_pct        = kMouseSensDefault;
 FlipYMode      g_flip_y_mode           = FlipYMode::Auto;
 ImFont*        g_font_regular          = nullptr;
 ImFont*        g_font_large            = nullptr;
-bool           g_drawer_in_module      = false;
 bool           g_focus_body            = false;
 bool           g_want_pane_focus       = true;
 bool           g_imgui_wants_b         = false;
@@ -129,6 +127,8 @@ uint32_t       g_prev_mouse_buttons    = 0;
 bool           g_hub_pos_custom        = false;
 int            g_hub_pos_x             = 0;
 int            g_hub_pos_y             = 0;
+float          g_drag_accum_x          = 0.0f;
+float          g_drag_accum_y          = 0.0f;
 bool           g_dragging_hub          = false;
 bool           g_resizing_hub          = false;
 
@@ -995,18 +995,12 @@ bool hostInit(const HostCallbacks& cbs) {
 
     g_inited = true;
 
-    // Load persisted overlay UX preferences (hotkey combo, layout, size & UI scale).
+    // Load persisted overlay UX preferences (hotkey combo, size, UI scale & mouse sensitivity).
     {
         int32_t saved_combo = static_cast<int32_t>(kDefaultToggleCombo);
         cfgGetInt("overlay", "key_combo", saved_combo, &saved_combo);
         const uint64_t m = static_cast<uint64_t>(static_cast<uint32_t>(saved_combo)) & kValidComboMask;
         g_toggle_combo = (m != 0) ? m : kDefaultToggleCombo;
-
-        int32_t saved_layout = 0;
-        cfgGetInt("overlay", "layout", 0, &saved_layout);
-        g_hub_layout = (saved_layout == static_cast<int32_t>(HubLayout::TeslaDrawer))
-                           ? HubLayout::TeslaDrawer
-                           : HubLayout::CetTwoPane;
 
         int32_t sw = kHubW, sh = kHubH;
         cfgGetInt("overlay", "hub_w", kHubW, &sw);
@@ -1014,24 +1008,21 @@ bool hostInit(const HostCallbacks& cbs) {
         g_hub_w = std::clamp(static_cast<int>(sw), kHubMinW, kHubMaxW);
         g_hub_h = std::clamp(static_cast<int>(sh), kHubMinH, kHubMaxH);
 
-        int32_t dw = kDrawerW, dh = kDrawerH;
-        cfgGetInt("overlay", "drawer_w", kDrawerW, &dw);
-        cfgGetInt("overlay", "drawer_h", kDrawerH, &dh);
-        g_drawer_w = std::clamp(static_cast<int>(dw), kDrawerMinW, kDrawerMaxW);
-        g_drawer_h = std::clamp(static_cast<int>(dh), kDrawerMinH, kDrawerMaxH);
-
         int32_t sc = 100;
         cfgGetInt("overlay", "ui_scale", 100, &sc);
         g_ui_scale_pct = std::clamp(static_cast<int>(sc), kUiScaleMin, kUiScaleMax);
         g_applied_scale_pct = 0;
         syncUiScaleIfNeeded();
 
+        int32_t ms = kMouseSensDefault;
+        cfgGetInt("overlay", "mouse_sens", kMouseSensDefault, &ms);
+        g_mouse_sens_pct = std::clamp(static_cast<int>(ms), kMouseSensMin, kMouseSensMax);
+
         int32_t fy = 0;
         cfgGetInt("overlay", "flip_y", 0, &fy);
         g_flip_y_mode = (fy == 1) ? FlipYMode::Normal :
                         (fy == 2) ? FlipYMode::Flipped : FlipYMode::Auto;
     }
-    g_drawer_in_module = false;
     g_focus_body = false;
     g_want_pane_focus = true;
     g_imgui_wants_b = false;
@@ -1047,6 +1038,8 @@ bool hostInit(const HostCallbacks& cbs) {
     g_hub_pos_custom = false;
     g_hub_pos_x = 0;
     g_hub_pos_y = 0;
+    g_drag_accum_x = 0.0f;
+    g_drag_accum_y = 0.0f;
     g_dragging_hub = false;
     g_resizing_hub = false;
 
@@ -1081,15 +1074,12 @@ void hostShutdown() {
     g_inited = false;
     g_overlay_open = false;
     g_toggle_combo = kDefaultToggleCombo;
-    g_hub_layout = HubLayout::CetTwoPane;
     g_hub_w = kHubW;
     g_hub_h = kHubH;
-    g_drawer_w = kDrawerW;
-    g_drawer_h = kDrawerH;
     g_ui_scale_pct = 100;
     g_applied_scale_pct = 0;
+    g_mouse_sens_pct = kMouseSensDefault;
     g_flip_y_mode = FlipYMode::Auto;
-    g_drawer_in_module = false;
     g_focus_body = false;
     g_want_pane_focus = true;
     g_imgui_wants_b = false;
@@ -1105,6 +1095,8 @@ void hostShutdown() {
     g_hub_pos_custom = false;
     g_hub_pos_x = 0;
     g_hub_pos_y = 0;
+    g_drag_accum_x = 0.0f;
+    g_drag_accum_y = 0.0f;
     g_dragging_hub = false;
     g_resizing_hub = false;
 }
@@ -1210,9 +1202,10 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
             g_combo_latched = true;
             const bool next_open = !g_overlay_open;
             if (next_open) {
-                g_drawer_in_module = false;
                 g_focus_body = false;
                 g_want_pane_focus = true;
+                g_drag_accum_x = 0.0f;
+                g_drag_accum_y = 0.0f;
                 g_dragging_hub = false;
                 g_resizing_hub = false;
             }
@@ -1223,11 +1216,7 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
 
         if (g_overlay_open) {
             if ((g_buttons_pressed & OUNCE_BTN_B) && !g_imgui_wants_b) {
-                if (g_hub_layout == HubLayout::TeslaDrawer && g_drawer_in_module) {
-                    g_drawer_in_module = false;
-                } else {
-                    apiSetOverlayOpen(false);
-                }
+                apiSetOverlayOpen(false);
             } else if (g_buttons_pressed & (OUNCE_BTN_ZL | OUNCE_BTN_ZR)) {
                 int slots[OUNCE_OVERLAY_MAX_ENTRIES];
                 const int n = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
@@ -1303,9 +1292,10 @@ bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner) {
 bool hostIsOverlayOpen() { return g_overlay_open; }
 void hostSetOverlayOpen(bool open) {
     if (open) {
-        g_drawer_in_module = false;
         g_focus_body = false;
         g_want_pane_focus = true;
+        g_drag_accum_x = 0.0f;
+        g_drag_accum_y = 0.0f;
         g_dragging_hub = false;
         g_resizing_hub = false;
     }
@@ -1360,38 +1350,16 @@ void hostStartComboRebind() {
 
 bool hostIsRebindingCombo() { return g_rebind_state != 0; }
 
-HubLayout hostGetLayout() { return g_hub_layout; }
-
-void hostSetLayout(HubLayout layout) {
-    g_hub_layout = layout;
-    g_hub_pos_custom = false;
-    if (layout == HubLayout::TeslaDrawer)
-        g_drawer_in_module = true; // stay on current tab when switching layout from Overlay tab
-    cfgSetInt("overlay", "layout", static_cast<int32_t>(layout));
-}
-
 void hostGetHubSize(int* out_w, int* out_h) {
-    if (g_hub_layout == HubLayout::TeslaDrawer) {
-        if (out_w) *out_w = g_drawer_w;
-        if (out_h) *out_h = g_drawer_h;
-    } else {
-        if (out_w) *out_w = g_hub_w;
-        if (out_h) *out_h = g_hub_h;
-    }
+    if (out_w) *out_w = g_hub_w;
+    if (out_h) *out_h = g_hub_h;
 }
 
 void hostSetHubSize(int w, int h) {
-    if (g_hub_layout == HubLayout::TeslaDrawer) {
-        g_drawer_w = std::clamp(w, kDrawerMinW, kDrawerMaxW);
-        g_drawer_h = std::clamp(h, kDrawerMinH, kDrawerMaxH);
-        cfgSetInt("overlay", "drawer_w", g_drawer_w);
-        cfgSetInt("overlay", "drawer_h", g_drawer_h);
-    } else {
-        g_hub_w = std::clamp(w, kHubMinW, kHubMaxW);
-        g_hub_h = std::clamp(h, kHubMinH, kHubMaxH);
-        cfgSetInt("overlay", "hub_w", g_hub_w);
-        cfgSetInt("overlay", "hub_h", g_hub_h);
-    }
+    g_hub_w = std::clamp(w, kHubMinW, kHubMaxW);
+    g_hub_h = std::clamp(h, kHubMinH, kHubMaxH);
+    cfgSetInt("overlay", "hub_w", g_hub_w);
+    cfgSetInt("overlay", "hub_h", g_hub_h);
 }
 
 int hostGetUiScalePercent() { return g_ui_scale_pct; }
@@ -1401,25 +1369,28 @@ void hostSetUiScalePercent(int pct) {
     cfgSetInt("overlay", "ui_scale", g_ui_scale_pct);
 }
 
+int hostGetMouseSensPercent() { return g_mouse_sens_pct; }
+
+void hostSetMouseSensPercent(int pct) {
+    g_mouse_sens_pct = std::clamp(pct, kMouseSensMin, kMouseSensMax);
+    cfgSetInt("overlay", "mouse_sens", g_mouse_sens_pct);
+}
+
 void hostApplySizePreset(int preset_idx) {
-    struct SizePreset { int hw; int hh; int dw; int dh; int scale; };
+    struct SizePreset { int hw; int hh; int scale; };
     static constexpr SizePreset kPresets[4] = {
-        {  620, 440, 380,  600, 100 }, // Small (Compact)
-        {  820, 580, 480,  740, 125 }, // Medium
-        { 1020, 720, 580,  860, 150 }, // Large
-        { 1240, 880, 720, 1000, 175 }, // XL (Docked / 4K)
+        {  620, 440, 100 }, // Small (Compact)
+        {  820, 580, 125 }, // Medium
+        { 1020, 720, 150 }, // Large
+        { 1240, 880, 175 }, // XL (Docked / 4K)
     };
     const int idx = std::clamp(preset_idx, 0, 3);
     const auto& p = kPresets[idx];
     g_hub_w = p.hw;
     g_hub_h = p.hh;
-    g_drawer_w = p.dw;
-    g_drawer_h = p.dh;
     g_ui_scale_pct = p.scale;
     cfgSetInt("overlay", "hub_w", g_hub_w);
     cfgSetInt("overlay", "hub_h", g_hub_h);
-    cfgSetInt("overlay", "drawer_w", g_drawer_w);
-    cfgSetInt("overlay", "drawer_h", g_drawer_h);
     cfgSetInt("overlay", "ui_scale", g_ui_scale_pct);
 }
 
@@ -1483,49 +1454,40 @@ bool hostSelectEntrySlot(int32_t slot) {
     if (!g_entries[slot].active)
         return false;
     g_selected_slot = slot;
-    if (g_hub_layout == HubLayout::TeslaDrawer) {
-        g_drawer_in_module = true;
-    } else {
-        g_focus_body = true;
-        g_want_pane_focus = true;
-    }
+    g_focus_body = true;
+    g_want_pane_focus = true;
     return true;
 }
 
-bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anchor,
+bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
                    int* out_pos_x, int* out_pos_y) {
     if (!g_inited || !g_overlay_open || !out_rgb)
         return false;
 
     syncUiScaleIfNeeded();
 
-    const bool is_drawer = (g_hub_layout == HubLayout::TeslaDrawer);
-    const int min_w = is_drawer ? kDrawerMinW : kHubMinW;
-    const int min_h = is_drawer ? kDrawerMinH : kHubMinH;
-    const int max_w = is_drawer ? kDrawerMaxW : kHubMaxW;
-    const int max_h = is_drawer ? kDrawerMaxH : kHubMaxH;
     const int tex_w = static_cast<int>(g_frame_info.swapchain_width);
     const int tex_h = static_cast<int>(g_frame_info.swapchain_height);
     const float ui_scale = static_cast<float>(g_ui_scale_pct) * 0.01f;
 
     auto computeClampedSize = [&]() {
-        int rw = is_drawer ? g_drawer_w : g_hub_w;
-        int rh = is_drawer ? g_drawer_h : g_hub_h;
+        int rw = g_hub_w;
+        int rh = g_hub_h;
         if (tex_w >= 320 && tex_h >= 240) {
             const int max_fit_w = tex_w - 64;
             const int max_fit_h = tex_h - 64;
             if (rw > max_fit_w) rw = std::max(240, max_fit_w);
             if (rh > max_fit_h) rh = std::max(200, max_fit_h);
         }
-        rw = std::clamp(rw, 240, max_w);
-        rh = std::clamp(rh, 200, max_h);
+        rw = std::clamp(rw, 240, kHubMaxW);
+        rh = std::clamp(rh, 200, kHubMaxH);
         return std::pair<int, int>{rw, rh};
     };
 
     auto [render_w, render_h] = computeClampedSize();
 
     // Compute or clamp Hub screen position (supports dragging anywhere on screen!).
-    const int default_x = is_drawer ? 32 : ((tex_w > render_w) ? (tex_w - render_w) / 2 : 0);
+    const int default_x = (tex_w > render_w) ? (tex_w - render_w) / 2 : 0;
     const int default_y = (tex_h > render_h) ? (tex_h - render_h) / 2 : 0;
     if (!g_hub_pos_custom) {
         g_hub_pos_x = default_x;
@@ -1558,36 +1520,52 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
 
     const float title_h = 28.0f * ui_scale;
     const float grip_sz = 24.0f * ui_scale;
-    const float dx = static_cast<float>(m.delta_x);
-    const float dy = static_cast<float>(m.delta_y);
+    const float sens    = static_cast<float>(g_mouse_sens_pct) * 0.01f;
+    const float dx      = static_cast<float>(m.delta_x) * sens;
+    const float dy      = static_cast<float>(m.delta_y) * sens;
 
     if (g_mouse_visible && left_pressed) {
         if (g_mouse_x >= static_cast<float>(render_w) - grip_sz &&
             g_mouse_y >= static_cast<float>(render_h) - grip_sz) {
             g_resizing_hub = true;
+            g_drag_accum_x = 0.0f;
+            g_drag_accum_y = 0.0f;
         } else if (g_mouse_y >= 0.0f && g_mouse_y < title_h) {
             g_dragging_hub = true;
             g_hub_pos_custom = true;
+            g_drag_accum_x = 0.0f;
+            g_drag_accum_y = 0.0f;
         }
     }
 
     if (left_released) {
         if (g_resizing_hub) {
             g_resizing_hub = false;
-            hostSetHubSize(is_drawer ? g_drawer_w : g_hub_w,
-                           is_drawer ? g_drawer_h : g_hub_h);
+            hostSetHubSize(g_hub_w, g_hub_h);
         }
         g_dragging_hub = false;
+        g_drag_accum_x = 0.0f;
+        g_drag_accum_y = 0.0f;
     }
 
     if (g_dragging_hub && mouse_left) {
-        g_hub_pos_x += m.delta_x;
-        g_hub_pos_y += m.delta_y;
+        g_drag_accum_x += dx;
+        g_drag_accum_y += dy;
+        const int step_x = static_cast<int>(g_drag_accum_x);
+        const int step_y = static_cast<int>(g_drag_accum_y);
+        g_drag_accum_x -= static_cast<float>(step_x);
+        g_drag_accum_y -= static_cast<float>(step_y);
+        g_hub_pos_x += step_x;
+        g_hub_pos_y += step_y;
     } else if (g_resizing_hub && mouse_left) {
-        int& target_w = is_drawer ? g_drawer_w : g_hub_w;
-        int& target_h = is_drawer ? g_drawer_h : g_hub_h;
-        target_w = std::clamp(target_w + m.delta_x, min_w, max_w);
-        target_h = std::clamp(target_h + m.delta_y, min_h, max_h);
+        g_drag_accum_x += dx;
+        g_drag_accum_y += dy;
+        const int step_x = static_cast<int>(g_drag_accum_x);
+        const int step_y = static_cast<int>(g_drag_accum_y);
+        g_drag_accum_x -= static_cast<float>(step_x);
+        g_drag_accum_y -= static_cast<float>(step_y);
+        g_hub_w = std::clamp(g_hub_w + step_x, kHubMinW, kHubMaxW);
+        g_hub_h = std::clamp(g_hub_h + step_y, kHubMinH, kHubMaxH);
         auto next_sz = computeClampedSize();
         render_w = next_sz.first;
         render_h = next_sz.second;
@@ -1614,11 +1592,12 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
         io.AddMouseButtonEvent(2, mouse_middle);
         if (m.wheel_y != 0)
             io.AddMouseWheelEvent(0.0f, static_cast<float>(m.wheel_y) * 0.25f);
-        if (!is_drawer && left_pressed && g_mouse_y >= title_h) {
+        if (left_pressed && g_mouse_y >= title_h) {
             const float sb_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
             g_focus_body = (g_mouse_x > sb_w + 14.0f);
         }
     } else {
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         io.AddMouseButtonEvent(0, false);
         io.AddMouseButtonEvent(1, false);
         io.AddMouseButtonEvent(2, false);
@@ -1631,7 +1610,7 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     bool swallow_right = false;
     bool check_left_exit = false;
     ImGuiID pre_nav_id = 0;
-    if (!is_drawer && g_rebind_state == 0 && !g_imgui_wants_b) {
+    if (g_rebind_state == 0 && !g_imgui_wants_b) {
         if (!g_focus_body && (g_buttons_pressed & OUNCE_BTN_RIGHT)) {
             g_focus_body = true;
             g_want_pane_focus = true;
@@ -1660,16 +1639,10 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     hostFormatCombo(g_toggle_combo, combo_str, sizeof(combo_str));
 
     char title_bar[96];
-    if (is_drawer) {
-        std::snprintf(title_bar, sizeof(title_bar),
-                      "libinject  |  %.0f FPS###LibInjectHub",
-                      g_frame_info.fps_avg);
-    } else {
-        std::snprintf(title_bar, sizeof(title_bar),
-                      "libinject   |   %016llX   |   %.0f FPS###LibInjectHub",
-                      static_cast<unsigned long long>(g_frame_info.program_id),
-                      g_frame_info.fps_avg);
-    }
+    std::snprintf(title_bar, sizeof(title_bar),
+                  "libinject   |   %016llX   |   %.0f FPS###LibInjectHub",
+                  static_cast<unsigned long long>(g_frame_info.program_id),
+                  g_frame_info.fps_avg);
 
     const ImGuiWindowFlags root_flags =
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -1684,140 +1657,88 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     const float footer_h = 30.0f * ui_scale;
     const float body_h   = std::max(60.0f, ImGui::GetContentRegionAvail().y - footer_h);
 
-    if (is_drawer) {
-        // Tesla-style compact left-edge vertical drawer with root list -> module drill-in.
-        ImGui::BeginChild("##TeslaDrawerBody", ImVec2(0.0f, body_h),
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
-        if (!g_drawer_in_module) {
-            ImGui::TextDisabled("MODULES (%d)  %016llX",
-                                n_menu, static_cast<unsigned long long>(g_frame_info.program_id));
-            ImGui::Separator();
-            for (int i = 0; i < n_menu; ++i) {
-                const EntrySlot& s = g_entries[slots[i]];
-                const bool is_sel = (slots[i] == g_selected_slot);
-                char row[80];
-                if (s.version[0])
-                    std::snprintf(row, sizeof(row), "%s  (v%s)##mod_%d", s.title, s.version, i);
-                else
-                    std::snprintf(row, sizeof(row), "%s##mod_%d", s.title, i);
-                if (ImGui::Selectable(row, is_sel)) {
-                    g_selected_slot = slots[i];
-                    g_drawer_in_module = true;
-                }
-            }
-        } else if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
-            const EntrySlot& active = g_entries[g_selected_slot];
-            if (ImGui::SmallButton("< Modules"))
-                g_drawer_in_module = false;
+    const ImVec4 active_border   = ImVec4(0.22f, 0.80f, 0.48f, 0.95f);
+    const ImVec4 inactive_border = ImVec4(0.22f, 0.26f, 0.34f, 0.85f);
+
+    // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
+    const float sidebar_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
+    const bool focus_sidebar = (g_want_pane_focus && !g_focus_body);
+    if (focus_sidebar)
+        g_want_pane_focus = false;
+    ImGui::PushStyleColor(ImGuiCol_Border, !g_focus_body ? active_border : inactive_border);
+    ImGui::BeginChild("##EntriesSidebar", ImVec2(sidebar_w, body_h), ImGuiChildFlags_Borders);
+    if (focus_sidebar) {
+        ImGuiWindow* sw = ImGui::GetCurrentWindow();
+        ImGui::FocusWindow(sw);
+        ImGui::NavInitWindow(sw, false);
+    }
+    ImGui::TextDisabled("MODULES (%d)", n_menu);
+    ImGui::Separator();
+    int focused_sidebar_slot = -1;
+    for (int i = 0; i < n_menu; ++i) {
+        const EntrySlot& s = g_entries[slots[i]];
+        const bool is_sel = (slots[i] == g_selected_slot);
+        if (ImGui::Selectable(s.title, is_sel)) {
+            g_selected_slot = slots[i];
+            g_focus_body = true;
+            g_want_pane_focus = true;
+        }
+        if (ImGui::IsItemFocused()) {
+            focused_sidebar_slot = slots[i];
+        }
+    }
+    if (focused_sidebar_slot >= 0 && g_last_sidebar_focus >= 0 &&
+        focused_sidebar_slot != g_last_sidebar_focus) {
+        g_selected_slot = focused_sidebar_slot;
+    }
+    g_last_sidebar_focus = focused_sidebar_slot;
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    ImGui::SameLine();
+
+    // Right Pane: Active Module Tab Body
+    const bool focus_body = (g_want_pane_focus && g_focus_body);
+    if (focus_body)
+        g_want_pane_focus = false;
+    ImGui::PushStyleColor(ImGuiCol_Border, g_focus_body ? active_border : inactive_border);
+    ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+    if (focus_body) {
+        ImGuiWindow* bw = ImGui::GetCurrentWindow();
+        ImGui::FocusWindow(bw);
+        ImGui::NavInitWindow(bw, true);
+    }
+    if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
+        const EntrySlot& active = g_entries[g_selected_slot];
+        ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
+        if (active.desc.version) {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
-            if (active.version[0]) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("v%s", active.version);
-            }
-            ImGui::Separator();
-            if (active.desc.on_draw_entry)
-                active.desc.on_draw_entry(&g_api, active.desc.user_data);
-            else
-                ImGui::TextDisabled("No menu UI registered.");
-        } else {
-            g_drawer_in_module = false;
+            ImGui::TextDisabled("v%s", active.desc.version);
         }
-        ImGui::EndChild();
-
+        if (active.desc.author) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("by %s", active.desc.author);
+        }
         ImGui::Separator();
-        if (g_rebind_state != 0) {
-            ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
-                               "Hold 2+ buttons then release to bind...");
-        } else if (!g_drawer_in_module) {
-            ImGui::TextDisabled("A: Open   B / %s: Close", combo_str);
-        } else {
-            ImGui::TextDisabled("A: Edit   B: Back   ZL/ZR: Tab");
-        }
+        if (active.desc.on_draw_entry)
+            active.desc.on_draw_entry(&g_api, active.desc.user_data);
+        else
+            ImGui::TextDisabled("No menu UI registered for this module.");
     } else {
-        const ImVec4 active_border   = ImVec4(0.22f, 0.80f, 0.48f, 0.95f);
-        const ImVec4 inactive_border = ImVec4(0.22f, 0.26f, 0.34f, 0.85f);
+        ImGui::TextDisabled("No overlay modules registered.");
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
 
-        // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
-        const float sidebar_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
-        const bool focus_sidebar = (g_want_pane_focus && !g_focus_body);
-        if (focus_sidebar)
-            g_want_pane_focus = false;
-        ImGui::PushStyleColor(ImGuiCol_Border, !g_focus_body ? active_border : inactive_border);
-        ImGui::BeginChild("##EntriesSidebar", ImVec2(sidebar_w, body_h), ImGuiChildFlags_Borders);
-        if (focus_sidebar) {
-            ImGuiWindow* sw = ImGui::GetCurrentWindow();
-            ImGui::FocusWindow(sw);
-            ImGui::NavInitWindow(sw, false);
-        }
-        ImGui::TextDisabled("MODULES (%d)", n_menu);
-        ImGui::Separator();
-        int focused_sidebar_slot = -1;
-        for (int i = 0; i < n_menu; ++i) {
-            const EntrySlot& s = g_entries[slots[i]];
-            const bool is_sel = (slots[i] == g_selected_slot);
-            if (ImGui::Selectable(s.title, is_sel)) {
-                g_selected_slot = slots[i];
-                g_focus_body = true;
-                g_want_pane_focus = true;
-            }
-            if (ImGui::IsItemFocused()) {
-                focused_sidebar_slot = slots[i];
-            }
-        }
-        if (focused_sidebar_slot >= 0 && g_last_sidebar_focus >= 0 &&
-            focused_sidebar_slot != g_last_sidebar_focus) {
-            g_selected_slot = focused_sidebar_slot;
-        }
-        g_last_sidebar_focus = focused_sidebar_slot;
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-
-        ImGui::SameLine();
-
-        // Right Pane: Active Module Tab Body
-        const bool focus_body = (g_want_pane_focus && g_focus_body);
-        if (focus_body)
-            g_want_pane_focus = false;
-        ImGui::PushStyleColor(ImGuiCol_Border, g_focus_body ? active_border : inactive_border);
-        ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
-        if (focus_body) {
-            ImGuiWindow* bw = ImGui::GetCurrentWindow();
-            ImGui::FocusWindow(bw);
-            ImGui::NavInitWindow(bw, true);
-        }
-        if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
-            const EntrySlot& active = g_entries[g_selected_slot];
-            ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
-            if (active.desc.version) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("v%s", active.desc.version);
-            }
-            if (active.desc.author) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("by %s", active.desc.author);
-            }
-            ImGui::Separator();
-            if (active.desc.on_draw_entry)
-                active.desc.on_draw_entry(&g_api, active.desc.user_data);
-            else
-                ImGui::TextDisabled("No menu UI registered for this module.");
-        } else {
-            ImGui::TextDisabled("No overlay modules registered.");
-        }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-
-        // Footer hint bar
-        ImGui::Separator();
-        if (g_rebind_state != 0) {
-            ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
-                               "Rebinding hotkey: hold 2+ buttons, then release...");
-        } else if (!g_focus_body) {
-            ImGui::TextDisabled("D-Pad Right / A: Enter Tab   ZL/ZR: Tab   B / %s: Close", combo_str);
-        } else {
-            ImGui::TextDisabled("D-Pad Left: Sidebar   A: Edit   ZL/ZR: Tab   B: Back/Close");
-        }
+    // Footer hint bar
+    ImGui::Separator();
+    if (g_rebind_state != 0) {
+        ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
+                           "Rebinding hotkey: hold 2+ buttons, then release...");
+    } else if (!g_focus_body) {
+        ImGui::TextDisabled("D-Pad Right / A: Enter Tab   ZL/ZR: Tab   B / %s: Close", combo_str);
+    } else {
+        ImGui::TextDisabled("D-Pad Left: Sidebar   A: Edit   ZL/ZR: Tab   B: Back/Close");
     }
 
     ImGui::End();
@@ -1877,11 +1798,10 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
         }
     }
     rasterizeDrawData(ImGui::GetDrawData(), out_rgb, render_w, render_h);
-    if (out_w)           *out_w           = render_w;
-    if (out_h)           *out_h           = render_h;
-    if (out_left_anchor) *out_left_anchor = is_drawer;
-    if (out_pos_x)       *out_pos_x       = g_hub_pos_x;
-    if (out_pos_y)       *out_pos_y       = g_hub_pos_y;
+    if (out_w)     *out_w     = render_w;
+    if (out_h)     *out_h     = render_h;
+    if (out_pos_x) *out_pos_x = g_hub_pos_x;
+    if (out_pos_y) *out_pos_y = g_hub_pos_y;
     return true;
 }
 

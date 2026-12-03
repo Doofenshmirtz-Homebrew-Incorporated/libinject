@@ -983,7 +983,8 @@ int main(int argc, char* argv[]) {
         const uint32_t dt_us = static_cast<uint32_t>(((now - prev_ticks) * 1000000ULL) / (freq ? freq : 19200000ULL));
         prev_ticks = now;
 
-        // Poll Switch 2 Joy-Con 2 mouse (nmouse) or USB mouse.
+        // Poll Switch 2 Joy-Con 2 mouse (nmouse) or USB mouse with reduced sensitivity.
+        constexpr float kManagerMouseSens = 0.40f;
         uint32_t mouse_btns = 0;
         float mouse_wheel = 0.0f;
         bool mouse_active = false;
@@ -995,17 +996,24 @@ int main(int argc, char* argv[]) {
             if (R_SUCCEEDED(hidGetMergedNmouseHandle(&mh)) &&
                 R_SUCCEEDED(hidGetNmouseStatesWithDelta(mh, mstates, 16, &mn)) && mn > 0) {
                 mouse_active = true;
-                int32_t wy = 0;
-                bool moved = false;
-                for (size_t i = 0; i < mn; ++i) {
-                    if (mstates[i].sampling_number <= last_nmouse_seq) break;
-                    if (mstates[i].delta_x != 0 || mstates[i].delta_y != 0) moved = true;
-                    wy += mstates[i].wheel_delta_y;
+                int32_t dx = 0, dy = 0, wy = 0;
+                if (last_nmouse_seq != 0) {
+                    for (size_t i = 0; i < mn; ++i) {
+                        if (mstates[i].sampling_number <= last_nmouse_seq) break;
+                        dx += mstates[i].delta_x;
+                        dy += mstates[i].delta_y;
+                        wy += mstates[i].wheel_delta_y;
+                    }
                 }
                 if (mstates[0].sampling_number > last_nmouse_seq)
                     last_nmouse_seq = mstates[0].sampling_number;
-                mouse_x = std::clamp(static_cast<float>(mstates[0].x), 0.0f, static_cast<float>(kWidth - 1));
-                mouse_y = std::clamp(static_cast<float>(mstates[0].y), 0.0f, static_cast<float>(kHeight - 1));
+                const bool moved = (dx != 0 || dy != 0);
+                if (moved) {
+                    mouse_x = std::clamp(mouse_x + static_cast<float>(dx) * kManagerMouseSens,
+                                         0.0f, static_cast<float>(kWidth - 1));
+                    mouse_y = std::clamp(mouse_y + static_cast<float>(dy) * kManagerMouseSens,
+                                         0.0f, static_cast<float>(kHeight - 1));
+                }
                 mouse_btns = mstates[0].buttons;
                 mouse_wheel = static_cast<float>(wy) * 0.25f;
                 if (moved || mouse_btns != 0 || wy != 0)
@@ -1018,17 +1026,24 @@ int main(int argc, char* argv[]) {
             const size_t un = hidGetMouseStates(um, 16);
             if (un > 0 && (um[0].attributes & HidMouseAttribute_IsConnected)) {
                 mouse_active = true;
-                int32_t wy = 0;
-                bool moved = false;
-                for (size_t i = 0; i < un; ++i) {
-                    if (um[i].sampling_number <= last_usb_seq) break;
-                    if (um[i].delta_x != 0 || um[i].delta_y != 0) moved = true;
-                    wy += um[i].wheel_delta_y;
+                int32_t dx = 0, dy = 0, wy = 0;
+                if (last_usb_seq != 0) {
+                    for (size_t i = 0; i < un; ++i) {
+                        if (um[i].sampling_number <= last_usb_seq) break;
+                        dx += um[i].delta_x;
+                        dy += um[i].delta_y;
+                        wy += um[i].wheel_delta_y;
+                    }
                 }
                 if (um[0].sampling_number > last_usb_seq)
                     last_usb_seq = um[0].sampling_number;
-                mouse_x = std::clamp(static_cast<float>(um[0].x), 0.0f, static_cast<float>(kWidth - 1));
-                mouse_y = std::clamp(static_cast<float>(um[0].y), 0.0f, static_cast<float>(kHeight - 1));
+                const bool moved = (dx != 0 || dy != 0);
+                if (moved) {
+                    mouse_x = std::clamp(mouse_x + static_cast<float>(dx) * kManagerMouseSens,
+                                         0.0f, static_cast<float>(kWidth - 1));
+                    mouse_y = std::clamp(mouse_y + static_cast<float>(dy) * kManagerMouseSens,
+                                         0.0f, static_cast<float>(kHeight - 1));
+                }
                 mouse_btns = um[0].buttons;
                 mouse_wheel = static_cast<float>(wy) * 0.25f;
                 if (moved || mouse_btns != 0 || wy != 0)

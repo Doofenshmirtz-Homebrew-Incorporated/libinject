@@ -17,24 +17,14 @@ constexpr int kHubW         = 620;
 constexpr int kHubH         = 440;
 constexpr int kHubMaxW      = 1240;
 constexpr int kHubMaxH      = 880;
-constexpr int kDrawerMinW   = 320;
-constexpr int kDrawerMinH   = 420;
-constexpr int kDrawerW      = 380;
-constexpr int kDrawerH      = 600;
-constexpr int kDrawerMaxW   = 760;
-constexpr int kDrawerMaxH   = 1000;
 constexpr int kHubMaxPixels = kHubMaxW * kHubMaxH;
-constexpr int kUiScaleMin   = 100;
-constexpr int kUiScaleMax   = 200;
-static_assert(kDrawerMaxW * kDrawerMaxH <= kHubMaxPixels,
-              "Tesla Left-Drawer max size must fit inside Hub staging buffer");
+constexpr int kUiScaleMin       = 100;
+constexpr int kUiScaleMax       = 200;
+constexpr int kMouseSensMin     = 10;
+constexpr int kMouseSensDefault = 35;
+constexpr int kMouseSensMax     = 150;
 constexpr int kHudMaxW = 360;
 constexpr int kHudMaxH = 340;
-
-enum class HubLayout : int {
-    CetTwoPane  = 0, ///< Centered 620x440 CyberEngineTweaks-style 2-pane hub
-    TeslaDrawer = 1, ///< Left-anchored 380x600 Tesla-style drill-in drawer
-};
 
 enum class FlipYMode : int {
     Auto    = 0, ///< Auto-detect via nvnDeviceGetWindowOriginMode (LOWER_LEFT -> flip)
@@ -100,13 +90,12 @@ struct HostMouseInput {
 /// Feeds relative Switch 2 mouse / Joy-Con 2 pointer input into the overlay host.
 void hostSetMouseInput(const HostMouseInput& mouse);
 
-/// Renders the active Hub (CET 2-Pane or Tesla Left-Drawer) into out_rgb.
+/// Renders the 2-pane CET Hub into out_rgb.
 /// Returns true if pixels were rendered (false if overlay closed).
-/// Optional out_w/out_h/out_left_anchor/out_pos_x/out_pos_y report rendered size & screen placement.
+/// Optional out_w/out_h/out_pos_x/out_pos_y report rendered size & screen placement.
 bool hostRenderHub(uint8_t* out_rgb,
                    int* out_w = nullptr,
                    int* out_h = nullptr,
-                   bool* out_left_anchor = nullptr,
                    int* out_pos_x = nullptr,
                    int* out_pos_y = nullptr);
 
@@ -117,15 +106,13 @@ void     hostFormatCombo(uint64_t mask, char* out, size_t out_cap);
 void     hostStartComboRebind();
 bool     hostIsRebindingCombo();
 
-/// Hub layout mode (persisted in overlay.layout).
-HubLayout hostGetLayout();
-void      hostSetLayout(HubLayout layout);
-
-/// Hub dimensions (for active layout) & UI scale (persisted in overlay.*).
+/// Hub dimensions, UI scale & mouse sensitivity (persisted in overlay.*).
 void hostGetHubSize(int* out_w, int* out_h);
 void hostSetHubSize(int w, int h);
 int  hostGetUiScalePercent();
 void hostSetUiScalePercent(int pct);
+int  hostGetMouseSensPercent();
+void hostSetMouseSensPercent(int pct);
 void hostApplySizePreset(int preset_idx); // 0=Small, 1=Medium, 2=Large, 3=XL
 
 /// Vertical orientation override (persisted in overlay.flip_y; default Auto).

@@ -243,21 +243,11 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
     api->ui.text("libinject API v%u  (%u / %u modules)",
                  api->abi_version, api->get_entry_count(), OUNCE_OVERLAY_MAX_ENTRIES);
 
-    // Layout mode: CET 2-Pane Hub vs Tesla Left-Drawer.
-    static constexpr const char* kLayouts[] = {"CET 2-Pane Hub", "Tesla Left-Drawer"};
-    int layout_idx = static_cast<int>(hostGetLayout());
-    if (api->ui.combo("Layout", &layout_idx, kLayouts, 2))
-        hostSetLayout(layout_idx == 1 ? HubLayout::TeslaDrawer : HubLayout::CetTwoPane);
-
-    // Resizable ImGui window dimensions & crisp font/UI scale.
+    // Resizable ImGui window dimensions, crisp font/UI scale & mouse sensitivity.
     int cur_w = kHubW, cur_h = kHubH;
     hostGetHubSize(&cur_w, &cur_h);
     int cur_scale = hostGetUiScalePercent();
-    const bool is_drawer = (hostGetLayout() == HubLayout::TeslaDrawer);
-    const int min_w = is_drawer ? kDrawerMinW : kHubMinW;
-    const int max_w = is_drawer ? kDrawerMaxW : kHubMaxW;
-    const int min_h = is_drawer ? kDrawerMinH : kHubMinH;
-    const int max_h = is_drawer ? kDrawerMaxH : kHubMaxH;
+    int cur_mouse_sens = hostGetMouseSensPercent();
 
     api->ui.text("Window Size: %dx%d  (Scale %d%%)", cur_w, cur_h, cur_scale);
     if (api->ui.small_button("Small"))
@@ -273,14 +263,16 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
         hostApplySizePreset(3);
 
     bool size_changed = false;
-    if (api->ui.slider_int("Width", &cur_w, min_w, max_w))
+    if (api->ui.slider_int("Width", &cur_w, kHubMinW, kHubMaxW))
         size_changed = true;
-    if (api->ui.slider_int("Height", &cur_h, min_h, max_h))
+    if (api->ui.slider_int("Height", &cur_h, kHubMinH, kHubMaxH))
         size_changed = true;
     if (size_changed)
         hostSetHubSize(cur_w, cur_h);
     if (api->ui.slider_int("UI Scale (%)", &cur_scale, kUiScaleMin, kUiScaleMax))
         hostSetUiScalePercent(cur_scale);
+    if (api->ui.slider_int("Mouse Sensitivity (%)", &cur_mouse_sens, kMouseSensMin, kMouseSensMax))
+        hostSetMouseSensPercent(cur_mouse_sens);
 
     static constexpr const char* kFlipModes[] = {"Auto (NVN Origin)", "Normal", "Flipped"};
     int flip_idx = static_cast<int>(hostGetFlipYMode());
@@ -290,7 +282,7 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
     }
     api->ui.separator();
 
-    // Configurable hotkey combo + Tesla-style presets + live recorder.
+    // Configurable hotkey combo + presets + live recorder.
     char combo_str[48];
     hostFormatCombo(hostGetToggleCombo(), combo_str, sizeof(combo_str));
     api->ui.text("Open/Close Hotkey: %s", combo_str);

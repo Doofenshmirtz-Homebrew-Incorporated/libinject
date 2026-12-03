@@ -605,12 +605,11 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                           tex_w >= hud_w + kMargin && tex_h >= hud_h + kMargin;
     int hub_w = ounce_overlay::kHubW;
     int hub_h = ounce_overlay::kHubH;
-    bool hub_left_anchor = false;
     int hub_x = 0;
     int hub_y = 0;
     bool draw_hub = false;
     if (want_hub) {
-        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_left_anchor, &hub_x, &hub_y);
+        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_x, &hub_y);
         if (draw_hub && (hub_w <= 0 || hub_h <= 0 || tex_w < hub_w || tex_h < hub_h)) {
             draw_hub = false;
         }

@@ -289,42 +289,48 @@ int main() {
     assert(ig->NavWindow && std::strstr(ig->NavWindow->Name, "EntriesSidebar") != nullptr);
     assert(ig->NavId != 0);
 
-    // Test Switch 2 mouse support: move cursor, drag title bar to reposition, drag bottom-right corner to resize!
+    // Test Switch 2 mouse support: reduced default sensitivity, drag title bar, drag resize!
     {
+        assert(ounce_overlay::hostGetMouseSensPercent() == ounce_overlay::kMouseSensDefault);
+        // Temporarily test at 50% sensitivity to verify scaling & sub-pixel accumulation.
+        ounce_overlay::hostSetMouseSensPercent(50);
+        assert(ounce_overlay::hostGetMouseSensPercent() == 50);
+
         int px0 = 0, py0 = 0, pw0 = 0, ph0 = 0;
-        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, nullptr, &px0, &py0));
-        // Move cursor to title bar (starts at center pw0/2, ph0/2 -> move up to y ~ 10)
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, &px0, &py0));
+        // Move cursor to title bar (starts at center pw0/2, ph0/2 -> move up to y ~ 10 at 0.5x)
         ounce_overlay::HostMouseInput hm{};
         hm.active = true;
         hm.delta_x = 0;
-        hm.delta_y = -(ph0 / 2) + 10;
+        hm.delta_y = -(ph0) + 20;
         ounce_overlay::hostSetMouseInput(hm);
-        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, nullptr, &px0, &py0));
-        // Press & drag title bar (+120, +80)
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, &px0, &py0));
+        // Press & drag title bar (+120, +80) at 50% sensitivity -> (+60, +40)
         hm.delta_x = 120;
         hm.delta_y = 80;
         hm.buttons = 1;
         ounce_overlay::hostSetMouseInput(hm);
         int px1 = 0, py1 = 0, pw1 = 0, ph1 = 0;
-        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, nullptr, &px1, &py1));
-        assert(px1 == px0 + 120 && py1 == py0 + 80);
-        // Release title bar, move to bottom-right grip, drag-resize (+100, +60)
-        hm.delta_x = pw1;
-        hm.delta_y = ph1;
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, &px1, &py1));
+        assert(px1 == px0 + 60 && py1 == py0 + 40);
+        // Release title bar, move to bottom-right grip, drag-resize (+100, +60) at 50% -> (+50, +30)
+        hm.delta_x = pw1 * 3;
+        hm.delta_y = ph1 * 3;
         hm.buttons = 0;
         ounce_overlay::hostSetMouseInput(hm);
-        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, nullptr, &px1, &py1));
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, &px1, &py1));
         hm.delta_x = 100;
         hm.delta_y = 60;
         hm.buttons = 1;
         ounce_overlay::hostSetMouseInput(hm);
         int pw2 = 0, ph2 = 0;
         assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw2, &ph2));
-        assert(pw2 == pw1 + 100 && ph2 == ph1 + 60);
-        // Release mouse button
+        assert(pw2 == pw1 + 50 && ph2 == ph1 + 30);
+        // Release mouse button & restore default sensitivity
         hm.delta_x = 0; hm.delta_y = 0; hm.buttons = 0;
         ounce_overlay::hostSetMouseInput(hm);
         assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+        ounce_overlay::hostSetMouseSensPercent(ounce_overlay::kMouseSensDefault);
         ounce_overlay::hostApplySizePreset(0);
     }
 
@@ -343,27 +349,14 @@ int main() {
     assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &rw, &rh));
     assert(rw <= 1280 - 64 && rh <= 720 - 64 && rw > 400 && rh > 300);
 
-    // Restore 4K swapchain and Small preset before Tesla drawer check.
+    // Restore 4K swapchain and Small preset, then test B closes the overlay.
     ounce_overlay::hostApplySizePreset(0);
-    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
-
-    // Test Tesla Left-Drawer layout + drill-in + B pop-back + close!
-    ounce_overlay::hostSetLayout(ounce_overlay::HubLayout::TeslaDrawer);
-    int dw = 0, dh = 0;
-    bool left_anchor = false;
-    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &dw, &dh, &left_anchor));
-    assert(dw == ounce_overlay::kDrawerW && dh == ounce_overlay::kDrawerH && left_anchor);
-    // First B pops back from module detail to root drawer list (stays open).
-    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_B, 1.0f / 60.0f);
-    assert(api->is_overlay_open());
-    assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &dw, &dh, &left_anchor));
-    // Release B, then second B closes drawer completely.
     ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
     ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_B, 1.0f / 60.0f);
     assert(!api->is_overlay_open());
     assert(probe.closes == 1);
 
-    // Test configurable Tesla key_combo (L + DDOWN + RS) + live rebind!
+    // Test configurable key_combo (L + DDOWN + RS) + live rebind!
     ounce_overlay::hostSetToggleCombo(OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK);
     char combo_name[48];
     ounce_overlay::hostFormatCombo(ounce_overlay::hostGetToggleCombo(), combo_name, sizeof(combo_name));
@@ -372,7 +365,7 @@ int main() {
     ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
     ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_PLUS | OUNCE_BTN_MINUS, 1.0f / 60.0f);
     assert(!api->is_overlay_open());
-    // New Tesla combo opens it!
+    // New combo opens it!
     ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK, 1.0f / 60.0f);
     assert(api->is_overlay_open());
     // Live rebind to ZL + ZR.
@@ -394,7 +387,7 @@ int main() {
     api->unregister_entry(cpp_h);
 
     ounce_overlay::hostShutdown();
-    std::printf("PASS: libinject API + libinject.hpp + HUD (%zu px) + CET Hub (%zu px) + Tesla Drawer + Rebind\n",
+    std::printf("PASS: libinject API + libinject.hpp + HUD (%zu px) + CET Hub (%zu px) + Mouse + Rebind\n",
                 hud_lit, non_bg);
     return 0;
 }
