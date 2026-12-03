@@ -150,6 +150,23 @@ void sanitizeId(const char* src, char* dst, size_t dst_sz) {
     dst[j] = '\0';
 }
 
+// Static scratch buffers protected by ctx->lock (PluginService worker thread
+// has a 16 KiB stack — never allocate multi-KiB buffers or FS_MAX_PATH arrays
+// on stack inside IPC handlers).
+char g_cfg_inbuf[1024];
+char g_cfg_outbuf[1280];
+char g_ini_inbuf[8192];
+char g_ini_outbuf[8448];
+char g_fs_path[FS_MAX_PATH];
+
+const char* setFsPath(const char* src) {
+    std::memset(g_fs_path, 0, sizeof(g_fs_path));
+    if (src)
+        std::strncpy(g_fs_path, src, sizeof(g_fs_path) - 1);
+    return g_fs_path;
+}
+
+__attribute__((noinline))
 bool modCfgGetInt(PluginContext* ctx, const char* mod_id, const char* key,
                   int32_t default_val, int32_t* out_val) {
     if (out_val) *out_val = default_val;
@@ -158,21 +175,21 @@ bool modCfgGetInt(PluginContext* ctx, const char* mod_id, const char* key,
     sanitizeId(mod_id, safe_mod, sizeof(safe_mod));
     if (!safe_mod[0]) return false;
 
-    char path[FS_MAX_PATH] = {};
-    std::snprintf(path, sizeof(path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    std::memset(g_fs_path, 0, sizeof(g_fs_path));
+    std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/overlay/config/%s.ini", safe_mod);
     FsFile f{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &f)))
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &f)))
         return false;
 
-    char buf[1024] = {};
+    std::memset(g_cfg_inbuf, 0, sizeof(g_cfg_inbuf));
     u64 got = 0;
-    const Result rc = fsFileRead(&f, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+    const Result rc = fsFileRead(&f, 0, g_cfg_inbuf, sizeof(g_cfg_inbuf) - 1, FsReadOption_None, &got);
     fsFileClose(&f);
     if (R_FAILED(rc) || got == 0)
         return false;
-    buf[got] = '\0';
+    g_cfg_inbuf[got] = '\0';
 
-    char* p = buf;
+    char* p = g_cfg_inbuf;
     while (*p) {
         char* nl = std::strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -190,6 +207,7 @@ bool modCfgGetInt(PluginContext* ctx, const char* mod_id, const char* key,
     return false;
 }
 
+__attribute__((noinline))
 bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32_t val) {
     if (!ctx || !ctx->sd_ok || !mod_id || !key) return false;
     char safe_mod[24];
@@ -198,30 +216,27 @@ bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32
     sanitizeId(key, safe_key, sizeof(safe_key));
     if (!safe_mod[0] || !safe_key[0]) return false;
 
-    char d1[FS_MAX_PATH] = "/kaihen";
-    char d2[FS_MAX_PATH] = "/kaihen/overlay";
-    char d3[FS_MAX_PATH] = "/kaihen/overlay/config";
-    fsFsCreateDirectory(&ctx->sd, d1);
-    fsFsCreateDirectory(&ctx->sd, d2);
-    fsFsCreateDirectory(&ctx->sd, d3);
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/overlay"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/overlay/config"));
 
-    char path[FS_MAX_PATH] = {};
-    std::snprintf(path, sizeof(path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    std::memset(g_fs_path, 0, sizeof(g_fs_path));
+    std::snprintf(g_fs_path, sizeof(g_fs_path), "/kaihen/overlay/config/%s.ini", safe_mod);
 
     // Read existing lines (up to 1 KiB), update matching key or append.
-    char inbuf[1024] = {};
+    std::memset(g_cfg_inbuf, 0, sizeof(g_cfg_inbuf));
     FsFile rf{};
-    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &rf))) {
+    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Read, &rf))) {
         u64 got = 0;
-        if (R_SUCCEEDED(fsFileRead(&rf, 0, inbuf, sizeof(inbuf) - 1, FsReadOption_None, &got)))
-            inbuf[got] = '\0';
+        if (R_SUCCEEDED(fsFileRead(&rf, 0, g_cfg_inbuf, sizeof(g_cfg_inbuf) - 1, FsReadOption_None, &got)))
+            g_cfg_inbuf[got] = '\0';
         fsFileClose(&rf);
     }
 
-    char outbuf[1280] = {};
+    std::memset(g_cfg_outbuf, 0, sizeof(g_cfg_outbuf));
     size_t out_len = 0;
     bool replaced = false;
-    char* p = inbuf;
+    char* p = g_cfg_inbuf;
     while (*p) {
         char* nl = std::strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -230,33 +245,33 @@ bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32
             *eq = '\0';
             int w = 0;
             if (std::strcmp(p, safe_key) == 0) {
-                w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+                w = std::snprintf(g_cfg_outbuf + out_len, sizeof(g_cfg_outbuf) - out_len,
                                   "%s=%d\n", safe_key, static_cast<int>(val));
                 replaced = true;
             } else {
-                w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+                w = std::snprintf(g_cfg_outbuf + out_len, sizeof(g_cfg_outbuf) - out_len,
                                   "%s=%s\n", p, eq + 1);
             }
-            if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(outbuf))
+            if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(g_cfg_outbuf))
                 out_len += static_cast<size_t>(w);
         }
         if (!nl) break;
         p = nl + 1;
     }
     if (!replaced) {
-        const int w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+        const int w = std::snprintf(g_cfg_outbuf + out_len, sizeof(g_cfg_outbuf) - out_len,
                                     "%s=%d\n", safe_key, static_cast<int>(val));
-        if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(outbuf))
+        if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(g_cfg_outbuf))
             out_len += static_cast<size_t>(w);
     }
 
-    fsFsDeleteFile(&ctx->sd, path);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, path, static_cast<s64>(out_len), 0)))
+    fsFsDeleteFile(&ctx->sd, g_fs_path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(out_len), 0)))
         return false;
     FsFile wf{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &wf)))
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &wf)))
         return false;
-    const Result wrc = fsFileWrite(&wf, 0, outbuf, out_len, FsWriteOption_Flush);
+    const Result wrc = fsFileWrite(&wf, 0, g_cfg_outbuf, out_len, FsWriteOption_Flush);
     fsFileClose(&wf);
     return R_SUCCEEDED(wrc);
 }
@@ -268,23 +283,23 @@ bool parseIniBoolToken(const char* s) {
     return std::strncmp(s, "1", 1) == 0 || std::strncmp(s, "true", 4) == 0;
 }
 
+__attribute__((noinline))
 bool kaihenIniGetModules(PluginContext* ctx, uint32_t* out_mask) {
     *out_mask = 0;
     if (!ctx->sd_ok)
         return false;
     FsFile f{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Read, &f)))
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kKaihenIniPath), FsOpenMode_Read, &f)))
         return true; // missing file => defaults (all 0)
-    char buf[8192];
     u64 got = 0;
-    const Result rrc = fsFileRead(&f, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+    const Result rrc = fsFileRead(&f, 0, g_ini_inbuf, sizeof(g_ini_inbuf) - 1, FsReadOption_None, &got);
     fsFileClose(&f);
     if (R_FAILED(rrc))
         return false;
-    buf[got] = '\0';
+    g_ini_inbuf[got] = '\0';
 
     bool in_modules = false;
-    char* p = buf;
+    char* p = g_ini_inbuf;
     while (*p) {
         char* nl = std::strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -321,31 +336,30 @@ bool kaihenIniGetModules(PluginContext* ctx, uint32_t* out_mask) {
     return true;
 }
 
+__attribute__((noinline))
 bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
     if (!ctx->sd_ok)
         return false;
-    fsFsCreateDirectory(&ctx->sd, "/kaihen");
-    fsFsCreateDirectory(&ctx->sd, "/kaihen/config");
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
+    fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/config"));
 
-    char inbuf[8192];
     size_t in_len = 0;
     {
         FsFile f{};
-        if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Read, &f))) {
+        if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, setFsPath(kKaihenIniPath), FsOpenMode_Read, &f))) {
             u64 got = 0;
-            if (R_SUCCEEDED(fsFileRead(&f, 0, inbuf, sizeof(inbuf) - 1, FsReadOption_None, &got)))
+            if (R_SUCCEEDED(fsFileRead(&f, 0, g_ini_inbuf, sizeof(g_ini_inbuf) - 1, FsReadOption_None, &got)))
                 in_len = static_cast<size_t>(got);
             fsFileClose(&f);
         }
     }
-    inbuf[in_len] = '\0';
+    g_ini_inbuf[in_len] = '\0';
 
-    char outbuf[8448];
     size_t out_len = 0;
     auto appendStr = [&](const char* str) {
         size_t n = std::strlen(str);
-        if (out_len + n < sizeof(outbuf) - 1) {
-            std::memcpy(outbuf + out_len, str, n);
+        if (out_len + n < sizeof(g_ini_outbuf) - 1) {
+            std::memcpy(g_ini_outbuf + out_len, str, n);
             out_len += n;
         }
     };
@@ -369,7 +383,7 @@ bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
     bool in_modules  = false;
     bool wrote_attach = false, wrote_libinject = false, wrote_dropin = false;
 
-    char* p = inbuf;
+    char* p = g_ini_inbuf;
     while (*p) {
         char* nl = std::strchr(p, '\n');
         if (nl) *nl = '\0';
@@ -440,19 +454,20 @@ bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
     if (in_modules) {
         appendModulesKeys(wrote_attach, wrote_libinject, wrote_dropin);
     } else if (!saw_modules) {
-        if (out_len > 0 && outbuf[out_len - 1] != '\n')
+        if (out_len > 0 && g_ini_outbuf[out_len - 1] != '\n')
             appendStr("\n");
         appendStr("[modules]\n");
         appendModulesKeys(false, false, false);
     }
 
-    fsFsDeleteFile(&ctx->sd, kKaihenIniPath);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, kKaihenIniPath, static_cast<s64>(out_len), 0)))
+    setFsPath(kKaihenIniPath);
+    fsFsDeleteFile(&ctx->sd, g_fs_path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(out_len), 0)))
         return false;
     FsFile wf{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, kKaihenIniPath, FsOpenMode_Write, &wf)))
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &wf)))
         return false;
-    const Result wrc = fsFileWrite(&wf, 0, outbuf, out_len, FsWriteOption_Flush);
+    const Result wrc = fsFileWrite(&wf, 0, g_ini_outbuf, out_len, FsWriteOption_Flush);
     fsFileClose(&wf);
     return R_SUCCEEDED(wrc);
 }
