@@ -60,32 +60,40 @@ Outputs:
 
 ## Installing
 
-### Auto-inject via kaiHEN LayeredFS (recommended)
+You need kaiHEN 20261201 or later, built with multi-module LayeredFS support
+(that's what loads `subsdk9` into games).
 
-With `kaihen` built with multi-module LayeredFS support, you don't need to copy
-`subsdk9` per game:
+### 1. Copy the files to your SD card
+
+| File | Copy to | Required? |
+| --- | --- | --- |
+| `overlay/build/libinject-manager.nro` | `sdmc:/switch/` | Yes |
+| `hook/deploy/subsdk9` | `sdmc:/kaihen/libinject/subsdk9` | Yes, but the manager copies it there for you the first time you open it |
+| `overlay/build/libinject-plugin.nso` | `sdmc:/kaihen/plugins/` | No. Without it you get no clock/temperature/fan/battery readings and settings aren't saved |
+| `modules/build/mangohud-overlay.nso` (or any other overlay) | `sdmc:/kaihen/modules/` | No, but without an overlay there's nothing to show |
+
+### 2. Turn it on
+
+Open **libinject Manager** from hbmenu and enable auto-inject, or edit
+`sdmc:/kaihen/config/kaihen.ini` yourself:
 
 ```ini
-# sdmc:/kaihen/config/kaihen.ini
 [modules]
-libinject = true   # auto-injects /kaihen/libinject/subsdk9 (fallback: /kaihen/mangohud/subsdk9) into all 64-bit games
-dropin = true      # auto-injects /kaihen/modules/*.nso into free subsdk0..9 slots
+libinject = true   # load subsdk9 into every 64-bit game
+dropin = true      # load the overlays in /kaihen/modules/
 ```
 
-1. Copy `hook/deploy/subsdk9` to `sdmc:/kaihen/libinject/subsdk9` (or open `libinject-manager.nro`, which syncs it automatically).
-2. Copy `overlay/build/libinject-plugin.nso` to `sdmc:/kaihen/plugins/libinject-plugin.nso` (provides hardware telemetry and `/kaihen/config/` persistence for all overlays).
-3. Drop any overlay modules (e.g. `modules/build/mangohud-overlay.nso`, `modules/build/sample_mod.nso`) into `sdmc:/kaihen/modules/`.
-4. Open `libinject-manager.nro` from hbmenu to enable/disable overlays (`.nso` ↔ `.nso.disabled`) and toggle `[modules]` in `kaihen.ini`, or override per title under `[game.<program_id>]`.
+The same keys under a `[game.<program id>]` section apply to one game only.
 
-### Manual per-game install
+To turn a single overlay off, disable it in the manager (it renames the file
+to `.nso.disabled`).
 
-1. Copy `libinject-manager.nro` to `sdmc:/switch/`.
-2. Copy `overlay/build/libinject-plugin.nso` to `sdmc:/kaihen/plugins/` (optional — without it
-   `libinject` and all drop-in overlays still work, just without live clock/temperature/fan/battery
-   readings or SD config persistence).
-3. Open `libinject-manager.nro` from hbmenu, switch to the **Per-Game Hook Manager** panel,
-   pick a game and press A. That writes `subsdk9` to `sdmc:/kaihen/contents/<program id>/exefs/`
-   (both `0100…` and `0400…` folders, so Switch 2 Editions work too). Press A again to remove it.
+### Only for some games
+
+Instead of auto-inject, you can install `subsdk9` into specific games: in the
+manager, open **Per-Game Hook Manager**, pick a game and press A. This copies
+`subsdk9` to `sdmc:/kaihen/contents/<program id>/exefs/` (both the `0100…` and
+`0400…` folders, so Switch 2 Editions work too). Press A again to remove it.
 
 ## Using it in game
 
