@@ -2,6 +2,7 @@
 DEVKITPRO       ?= /opt/devkitpro
 LIBOUNCE        ?= $(DEVKITPRO)/libounce
 KAIHEN_DIR      ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+KAIHEN_INCLUDE  ?= $(KAIHEN_DIR)/include
 DRAKO3D_DIR     ?= ../third_party/drako3d
 IMGUI_DIR       ?= ../third_party/imgui
 CORE_LIB        ?= ../core/build/libmangohud_core.a
@@ -21,7 +22,7 @@ CXXFLAGS        := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
                    -ffunction-sections -fdata-sections \
                    -D__SWITCH__ -D__SWITCH2__ \
                    -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS \
-                   -I$(KAIHEN_DIR)/include -I$(LIBOUNCE)/include \
+                   -I$(KAIHEN_INCLUDE) -I$(LIBOUNCE)/include \
                    -I$(DRAKO3D_DIR)/include -I$(IMGUI_DIR) \
                    -I../common -I../core/include -Isource
 

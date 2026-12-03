@@ -21,8 +21,9 @@ To build:
 - libkaihen, built, with its headers and `build/libkaihen_plugin.a`.
   The path defaults to my local checkout, so point it at yours:
   ```sh
-  make KAIHEN_DIR=/path/to/kaihen/libkaihen KAIHEN_INCLUDE=/path/to/kaihen/libkaihen/include
+  make KAIHEN_DIR=../kaihen/libkaihen
   ```
+  (Relative paths work; `KAIHEN_INCLUDE` defaults to `$(KAIHEN_DIR)/include`.)
 - Host `gcc`/`g++` with ASan/UBSan, only for `make test`.
 
 Dear ImGui (1.91.8) and drako3d are vendored in `third_party/`, nothing to fetch.

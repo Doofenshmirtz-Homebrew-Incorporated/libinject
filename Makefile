@@ -9,6 +9,12 @@
 DEVKITPRO ?= /opt/devkitpro
 export DEVKITPRO
 
+KAIHEN_DIR     ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+KAIHEN_INCLUDE ?= $(KAIHEN_DIR)/include
+KAIHEN_DIR_ABS     := $(abspath $(KAIHEN_DIR))
+KAIHEN_INCLUDE_ABS := $(abspath $(KAIHEN_INCLUDE))
+KAIHEN_SUBMAKE_ARGS := KAIHEN_DIR="$(KAIHEN_DIR_ABS)" KAIHEN_INCLUDE="$(KAIHEN_INCLUDE_ABS)"
+
 .PHONY: all core hook modules overlay test clean
 
 all: core hook modules overlay
@@ -17,13 +23,13 @@ core:
 	$(MAKE) -C core
 
 hook:
-	$(MAKE) -C hook
+	$(MAKE) -C hook $(KAIHEN_SUBMAKE_ARGS)
 
 modules:
 	$(MAKE) -C modules
 
 overlay: core hook
-	$(MAKE) -C overlay
+	$(MAKE) -C overlay $(KAIHEN_SUBMAKE_ARGS)
 
 test:
 	$(MAKE) -C core test
