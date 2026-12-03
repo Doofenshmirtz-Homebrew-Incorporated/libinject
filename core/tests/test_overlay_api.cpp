@@ -8,6 +8,8 @@
 #include "../../hook/source/program/overlay_host.hpp"
 #include "../../hook/source/program/builtin_mods.hpp"
 #include "../../modules/mangohud/mangohud_mod.hpp"
+#include "../../third_party/imgui/imgui.h"
+#include "../../third_party/imgui/imgui_internal.h"
 
 #include <cassert>
 #include <cmath>
@@ -264,6 +266,28 @@ int main() {
             ++non_bg;
     }
     assert(non_bg > 50000);
+
+    // Test D-Pad Right moves focus INSIDE the active tab and D-Pad Left moves back OUT to sidebar!
+    auto stepBtn = [&](uint64_t btn) {
+        ounce_overlay::hostBeginFrame(fi, tel, btn, 1.0f / 60.0f);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+        ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+    };
+    stepBtn(OUNCE_BTN_DOWN); // highlight in sidebar
+    ImGuiContext* ig = ImGui::GetCurrentContext();
+    assert(ig && ig->NavWindow);
+    assert(std::strstr(ig->NavWindow->Name, "EntriesSidebar") != nullptr);
+    const ImGuiID sidebar_nav_id = ig->NavId;
+    assert(sidebar_nav_id != 0);
+
+    stepBtn(OUNCE_BTN_RIGHT); // must jump focus directly INSIDE EntryBody!
+    assert(ig->NavWindow && std::strstr(ig->NavWindow->Name, "EntryBody") != nullptr);
+    assert(ig->NavId != 0 && ig->NavId != sidebar_nav_id);
+
+    stepBtn(OUNCE_BTN_LEFT); // at leftmost item in EntryBody -> must jump BACK OUT to EntriesSidebar!
+    assert(ig->NavWindow && std::strstr(ig->NavWindow->Name, "EntriesSidebar") != nullptr);
+    assert(ig->NavId != 0);
 
     // Test resizable ImGui presets (Large / XL), custom size + UI scale, and 720p auto-clamping!
     ounce_overlay::hostApplySizePreset(3); // XL: 1240x880 @ 175%

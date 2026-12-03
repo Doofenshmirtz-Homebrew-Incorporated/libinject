@@ -3,6 +3,7 @@
 #include "imgui_font_karla.hpp"
 #include "mangohud_font.hpp"
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -111,6 +112,10 @@ FlipYMode      g_flip_y_mode           = FlipYMode::Auto;
 ImFont*        g_font_regular          = nullptr;
 ImFont*        g_font_large            = nullptr;
 bool           g_drawer_in_module      = false;
+bool           g_focus_body            = false;
+bool           g_want_pane_focus       = true;
+bool           g_imgui_wants_b         = false;
+int            g_last_sidebar_focus    = -1;
 int            g_rebind_state          = 0; // 0=idle, 1=wait_release, 2=capturing
 uint64_t       g_rebind_peak           = 0;
 float          g_rebind_timer          = 0.0f;
@@ -1015,6 +1020,10 @@ bool hostInit(const HostCallbacks& cbs) {
                         (fy == 2) ? FlipYMode::Flipped : FlipYMode::Auto;
     }
     g_drawer_in_module = false;
+    g_focus_body = false;
+    g_want_pane_focus = true;
+    g_imgui_wants_b = false;
+    g_last_sidebar_focus = -1;
     g_rebind_state = 0;
     g_rebind_peak = 0;
     g_rebind_timer = 0.0f;
@@ -1059,6 +1068,10 @@ void hostShutdown() {
     g_applied_scale_pct = 0;
     g_flip_y_mode = FlipYMode::Auto;
     g_drawer_in_module = false;
+    g_focus_body = false;
+    g_want_pane_focus = true;
+    g_imgui_wants_b = false;
+    g_last_sidebar_focus = -1;
     g_rebind_state = 0;
     g_rebind_peak = 0;
     g_rebind_timer = 0.0f;
@@ -1164,15 +1177,18 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
         if (combo && !g_combo_latched) {
             g_combo_latched = true;
             const bool next_open = !g_overlay_open;
-            if (next_open)
+            if (next_open) {
                 g_drawer_in_module = false;
+                g_focus_body = false;
+                g_want_pane_focus = true;
+            }
             apiSetOverlayOpen(next_open);
         } else if (!combo) {
             g_combo_latched = false;
         }
 
         if (g_overlay_open) {
-            if (g_buttons_pressed & OUNCE_BTN_B) {
+            if ((g_buttons_pressed & OUNCE_BTN_B) && !g_imgui_wants_b) {
                 if (g_hub_layout == HubLayout::TeslaDrawer && g_drawer_in_module) {
                     g_drawer_in_module = false;
                 } else {
@@ -1187,6 +1203,8 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
                         if (slots[i] == g_selected_slot) cur_pos = i;
                     const int dir = (g_buttons_pressed & OUNCE_BTN_ZR) ? +1 : -1;
                     g_selected_slot = slots[(cur_pos + n + dir) % n];
+                    if (g_focus_body)
+                        g_want_pane_focus = true;
                 }
             }
         }
@@ -1250,8 +1268,11 @@ bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner) {
 
 bool hostIsOverlayOpen() { return g_overlay_open; }
 void hostSetOverlayOpen(bool open) {
-    if (open)
+    if (open) {
         g_drawer_in_module = false;
+        g_focus_body = false;
+        g_want_pane_focus = true;
+    }
     apiSetOverlayOpen(open);
 }
 
@@ -1421,8 +1442,12 @@ bool hostSelectEntrySlot(int32_t slot) {
     if (!g_entries[slot].active)
         return false;
     g_selected_slot = slot;
-    if (g_hub_layout == HubLayout::TeslaDrawer)
+    if (g_hub_layout == HubLayout::TeslaDrawer) {
         g_drawer_in_module = true;
+    } else {
+        g_focus_body = true;
+        g_want_pane_focus = true;
+    }
     return true;
 }
 
@@ -1454,12 +1479,32 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     io.DisplaySize = ImVec2(static_cast<float>(render_w), static_cast<float>(render_h));
     io.DeltaTime   = g_last_dt;
 
+    // Explicit 2-pane focus crossing for CET 2-Pane Hub:
+    //   - Sidebar + D-Pad Right -> jump focus directly INTO the active tab body.
+    //   - Tab Body + D-Pad Left -> let ImGui move left across any horizontal buttons;
+    //     if already at the leftmost item (NavId unchanged), pop focus BACK OUT to sidebar.
+    bool swallow_right = false;
+    bool check_left_exit = false;
+    ImGuiID pre_nav_id = 0;
+    if (!is_drawer && g_rebind_state == 0 && !g_imgui_wants_b) {
+        if (!g_focus_body && (g_buttons_pressed & OUNCE_BTN_RIGHT)) {
+            g_focus_body = true;
+            g_want_pane_focus = true;
+            swallow_right = true;
+        } else if (g_focus_body && (g_buttons_pressed & OUNCE_BTN_LEFT)) {
+            check_left_exit = true;
+            if (ImGuiContext* ig = ImGui::GetCurrentContext())
+                pre_nav_id = ig->NavId;
+        }
+    }
+
     const uint64_t nav_btns = (g_rebind_state == 0) ? g_buttons : 0ULL;
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (nav_btns & OUNCE_BTN_UP)    != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (nav_btns & OUNCE_BTN_DOWN)  != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (nav_btns & OUNCE_BTN_LEFT)  != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (nav_btns & OUNCE_BTN_RIGHT) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, !swallow_right && ((nav_btns & OUNCE_BTN_RIGHT) != 0));
     io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (nav_btns & OUNCE_BTN_A)     != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, g_imgui_wants_b && ((nav_btns & OUNCE_BTN_B) != 0));
 
     ImGui::NewFrame();
 
@@ -1496,7 +1541,8 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
 
     if (is_drawer) {
         // Tesla-style compact left-edge vertical drawer with root list -> module drill-in.
-        ImGui::BeginChild("##TeslaDrawerBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+        ImGui::BeginChild("##TeslaDrawerBody", ImVec2(0.0f, body_h),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
         if (!g_drawer_in_module) {
             ImGui::TextDisabled("MODULES (%d)  %016llX",
                                 n_menu, static_cast<unsigned long long>(g_frame_info.program_id));
@@ -1544,23 +1590,57 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
             ImGui::TextDisabled("A: Edit   B: Back   ZL/ZR: Tab");
         }
     } else {
+        const ImVec4 active_border   = ImVec4(0.22f, 0.80f, 0.48f, 0.95f);
+        const ImVec4 inactive_border = ImVec4(0.22f, 0.26f, 0.34f, 0.85f);
+
         // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
         const float sidebar_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
+        const bool focus_sidebar = (g_want_pane_focus && !g_focus_body);
+        if (focus_sidebar)
+            g_want_pane_focus = false;
+        ImGui::PushStyleColor(ImGuiCol_Border, !g_focus_body ? active_border : inactive_border);
         ImGui::BeginChild("##EntriesSidebar", ImVec2(sidebar_w, body_h), ImGuiChildFlags_Borders);
+        if (focus_sidebar) {
+            ImGuiWindow* sw = ImGui::GetCurrentWindow();
+            ImGui::FocusWindow(sw);
+            ImGui::NavInitWindow(sw, false);
+        }
         ImGui::TextDisabled("MODULES (%d)", n_menu);
         ImGui::Separator();
+        int focused_sidebar_slot = -1;
         for (int i = 0; i < n_menu; ++i) {
             const EntrySlot& s = g_entries[slots[i]];
             const bool is_sel = (slots[i] == g_selected_slot);
-            if (ImGui::Selectable(s.title, is_sel))
+            if (ImGui::Selectable(s.title, is_sel)) {
                 g_selected_slot = slots[i];
+                g_focus_body = true;
+                g_want_pane_focus = true;
+            }
+            if (ImGui::IsItemFocused()) {
+                focused_sidebar_slot = slots[i];
+            }
         }
+        if (focused_sidebar_slot >= 0 && g_last_sidebar_focus >= 0 &&
+            focused_sidebar_slot != g_last_sidebar_focus) {
+            g_selected_slot = focused_sidebar_slot;
+        }
+        g_last_sidebar_focus = focused_sidebar_slot;
         ImGui::EndChild();
+        ImGui::PopStyleColor();
 
         ImGui::SameLine();
 
         // Right Pane: Active Module Tab Body
+        const bool focus_body = (g_want_pane_focus && g_focus_body);
+        if (focus_body)
+            g_want_pane_focus = false;
+        ImGui::PushStyleColor(ImGuiCol_Border, g_focus_body ? active_border : inactive_border);
         ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+        if (focus_body) {
+            ImGuiWindow* bw = ImGui::GetCurrentWindow();
+            ImGui::FocusWindow(bw);
+            ImGui::NavInitWindow(bw, true);
+        }
         if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
             const EntrySlot& active = g_entries[g_selected_slot];
             ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
@@ -1581,14 +1661,17 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
             ImGui::TextDisabled("No overlay modules registered.");
         }
         ImGui::EndChild();
+        ImGui::PopStyleColor();
 
         // Footer hint bar
         ImGui::Separator();
         if (g_rebind_state != 0) {
             ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
                                "Rebinding hotkey: hold 2+ buttons, then release...");
+        } else if (!g_focus_body) {
+            ImGui::TextDisabled("D-Pad Right / A: Enter Tab   ZL/ZR: Tab   B / %s: Close", combo_str);
         } else {
-            ImGui::TextDisabled("ZL/ZR: Tab   D-Pad: Move   A: Select   B / %s: Close", combo_str);
+            ImGui::TextDisabled("D-Pad Left: Sidebar   A: Edit   ZL/ZR: Tab   B: Back/Close");
         }
     }
 
@@ -1600,7 +1683,22 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
             s.desc.on_draw_window(&g_api, s.desc.user_data);
     }
 
+    // Track whether ImGui has an active widget (slider/input) or open popup (combo)
+    // so pressing B cancels the widget instead of closing the whole overlay.
+    g_imgui_wants_b = ImGui::IsAnyItemActive() ||
+                      ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+
     ImGui::Render();
+
+    // If user pressed D-Pad Left inside the tab body and ImGui had no item to the left,
+    // immediately pop focus back out to the module sidebar!
+    if (check_left_exit) {
+        ImGuiContext* ig = ImGui::GetCurrentContext();
+        if (!ig || ig->NavId == pre_nav_id || ig->NavId == 0) {
+            g_focus_body = false;
+            g_want_pane_focus = true;
+        }
+    }
     rasterizeDrawData(ImGui::GetDrawData(), out_rgb, render_w, render_h);
     if (out_w)           *out_w           = render_w;
     if (out_h)           *out_h           = render_h;
