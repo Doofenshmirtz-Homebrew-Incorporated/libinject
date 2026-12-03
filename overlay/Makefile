@@ -30,7 +30,7 @@ CXXFLAGS        := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
 
 all: plugin overlay
 
-plugin: $(OUT)/mangohud.nso
+plugin: $(OUT)/libinject-plugin.nso
 overlay: $(OUT)/libinject-manager.nro
 
 $(OUT):
@@ -45,14 +45,14 @@ $(OUT)/%.o: source/%.cpp | $(OUT)
 $(OUT)/%.o: source/%.S shaders/imgui_vsh.dksh shaders/imgui_fsh.dksh ../hook/deploy/subsdk9 | $(OUT)
 	$(PREFIX)gcc $(ARCH) -c $< -o $@
 
-# 1. Resident kaiHEN plugin (/kaihen/plugins/mangohud.nso)
-$(OUT)/mangohud.elf: $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o $(OUT)/switch.specs
+# 1. Resident kaiHEN helper plugin (/kaihen/plugins/libinject-plugin.nso)
+$(OUT)/libinject-plugin.elf: $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o $(OUT)/switch.specs
 	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
 	    $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o \
 	    -L$(KAIHEN_DIR)/build -lkaihen_plugin \
 	    -L$(LIBOUNCE)/lib -lounce_core -o $@
 
-$(OUT)/mangohud.nso: $(OUT)/mangohud.elf
+$(OUT)/libinject-plugin.nso: $(OUT)/libinject-plugin.elf
 	$(ELF2NSO) $< $@
 
 # 2. Switch 2 drako3d Dear ImGui libinject Overlay Manager NRO

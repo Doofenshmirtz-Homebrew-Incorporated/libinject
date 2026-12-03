@@ -5,7 +5,7 @@ kaiHEN/okaiHEN. It gets loaded into a game as `subsdk9`, hooks NVN present and H
 and gives modules a Dear ImGui menu, a HUD layer drawn on top of the game, a
 small config store and a log console.
 
-MangoHud ships as a standalone drop-in example overlay (`modules/build/mangohud.nso`),
+MangoHud ships as a standalone drop-in example overlay (`modules/build/mangohud-overlay.nso`),
 completely separate from the `subsdk9` host. `libinject` works on its own with zero
 baked-in overlays — drop any overlay `.nso` into `sdmc:/kaihen/modules/` and toggle
 it from **libinject Manager** (`libinject-manager.nro`).
@@ -51,10 +51,10 @@ Outputs:
 | File | What it is |
 | --- | --- |
 | `hook/deploy/subsdk9` | Standalone `libinject` in-game runtime (no overlays baked in). Also embedded in the manager NRO. |
-| `modules/build/mangohud.nso` | Standalone drop-in MangoHud **in-game overlay** (~6 KiB) → `sdmc:/kaihen/modules/mangohud.nso`. |
+| `modules/build/mangohud-overlay.nso` | Standalone drop-in MangoHud **in-game overlay** (~6 KiB) → `sdmc:/kaihen/modules/mangohud-overlay.nso`. |
 | `modules/build/sample_mod.nso` | Minimal standalone drop-in example overlay (~4 KiB) → `sdmc:/kaihen/modules/`. |
 | `overlay/build/libinject-manager.nro` | **libinject Manager**: toggle installed overlays in `/kaihen/modules/`, toggle LayeredFS auto-inject, or install `subsdk9` per game. |
-| `overlay/build/mangohud.nso` | Resident kaiHEN **helper plugin** (~119 KiB) → `sdmc:/kaihen/plugins/mangohud.nso` (hardware telemetry + `/kaihen/config/` persistence + `/kaihen/logs/`). **Different binary from `modules/build/mangohud.nso` — install both into their respective folders for full sensors & saved settings.** |
+| `overlay/build/libinject-plugin.nso` | Resident kaiHEN **helper plugin** (~119 KiB) → `sdmc:/kaihen/plugins/libinject-plugin.nso` (hardware telemetry + `/kaihen/config/` persistence + `/kaihen/logs/`). |
 
 `hook/deploy/main.npdm` is also produced but isn't used; LayeredFS ignores it.
 
@@ -73,15 +73,16 @@ dropin = true      # auto-injects /kaihen/modules/*.nso into free subsdk0..9 slo
 ```
 
 1. Copy `hook/deploy/subsdk9` to `sdmc:/kaihen/libinject/subsdk9` (or open `libinject-manager.nro`, which syncs it automatically).
-2. Drop any overlay modules (e.g. `modules/build/mangohud.nso`, `modules/build/sample_mod.nso`) into `sdmc:/kaihen/modules/`.
-3. Open `libinject-manager.nro` from hbmenu to enable/disable overlays (`.nso` ↔ `.nso.disabled`) and toggle `[modules]` in `kaihen.ini`, or override per title under `[game.<program_id>]`.
+2. Copy `overlay/build/libinject-plugin.nso` to `sdmc:/kaihen/plugins/libinject-plugin.nso` (provides hardware telemetry and `/kaihen/config/` persistence for all overlays).
+3. Drop any overlay modules (e.g. `modules/build/mangohud-overlay.nso`, `modules/build/sample_mod.nso`) into `sdmc:/kaihen/modules/`.
+4. Open `libinject-manager.nro` from hbmenu to enable/disable overlays (`.nso` ↔ `.nso.disabled`) and toggle `[modules]` in `kaihen.ini`, or override per title under `[game.<program_id>]`.
 
 ### Manual per-game install
 
 1. Copy `libinject-manager.nro` to `sdmc:/switch/`.
-2. Optional: copy `overlay/build/mangohud.nso` to `sdmc:/kaihen/plugins/`. Without it
-   `libinject` and all drop-in overlays still work, you just won't get live clock/temperature/fan/battery
-   readings or SD config persistence from the helper service.
+2. Copy `overlay/build/libinject-plugin.nso` to `sdmc:/kaihen/plugins/` (optional — without it
+   `libinject` and all drop-in overlays still work, just without live clock/temperature/fan/battery
+   readings or SD config persistence).
 3. Open `libinject-manager.nro` from hbmenu, switch to the **Per-Game Hook Manager** panel,
    pick a game and press A. That writes `subsdk9` to `sdmc:/kaihen/contents/<program id>/exefs/`
    (both `0100…` and `0400…` folders, so Switch 2 Editions work too). Press A again to remove it.
@@ -142,7 +143,7 @@ What's in the API (`LIBINJECT_ABI_VERSION == 2`):
 - `api->hud.*`: text, boxes, lines and graphs drawn onto the game's swapchain.
   Set `OUNCE_ENTRY_HAS_HUD` and implement `on_draw_hud`.
 - `api->cfg.get_*/set_*`: `int`/`bool`/`float` keys. Stored in memory, and
-  saved to `sdmc:/kaihen/config/<mod_id>.ini` when `mangohud.nso` is
+  saved to `sdmc:/kaihen/config/<mod_id>.ini` when `libinject-plugin.nso` is
   running (logs go to `sdmc:/kaihen/logs/`).
 - `api->sys.log`: writes to the Console tab (last 128 lines).
 - `api->hook.*`: symbol lookup and code patching.
@@ -177,7 +178,7 @@ logging and a HUD badge.
   - `source/program/builtin_mods.cpp`: built-in tabs (**Overlays**, Console, Inspector, kaiHEN Plugins, Overlay)
 - `modules/`: standalone drop-in overlay `.nso` builds for `sdmc:/kaihen/modules/`
   - `sdk/`: freestanding Switch 2 MOD0 crt0, linker script, and `DT_INIT` registration glue
-  - `mangohud/`: standalone MangoHud overlay (`modules/build/mangohud.nso`)
+  - `mangohud/`: standalone MangoHud overlay (`modules/build/mangohud-overlay.nso`)
 - `core/`: MangoHud config parser and frame stats, plus the host tests
-- `overlay/`: `libinject-manager.nro` (general overlay & LayeredFS manager) and optional `mangohud.nso` kaiHEN helper plugin
+- `overlay/`: `libinject-manager.nro` (general overlay & LayeredFS manager) and `libinject-plugin.nso` kaiHEN helper plugin
 - `examples/sample_mod/`: minimal drop-in module (`modules/build/sample_mod.nso`)

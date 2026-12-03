@@ -24,7 +24,7 @@ SDK_OBJS := $(OUT)/crt0.o $(OUT)/module_entry.o
 
 .PHONY: all clean
 
-all: $(OUT)/mangohud.nso $(OUT)/sample_mod.nso
+all: $(OUT)/mangohud-overlay.nso $(OUT)/sample_mod.nso
 
 $(OUT):
 	mkdir -p $@
@@ -39,10 +39,10 @@ $(OUT)/module_entry.o: sdk/module_entry.c ../include/libinject.h ../include/ounc
 $(OUT)/mangohud_mod.o: mangohud/mangohud_mod.cpp mangohud/mangohud_mod.hpp ../include/libinject.h | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
 
-$(OUT)/mangohud.elf: $(SDK_OBJS) $(OUT)/mangohud_mod.o sdk/module.ld
+$(OUT)/mangohud-overlay.elf: $(SDK_OBJS) $(OUT)/mangohud_mod.o sdk/module.ld
 	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(OUT)/mangohud_mod.o -lgcc -o $@
 
-$(OUT)/mangohud.nso: $(OUT)/mangohud.elf
+$(OUT)/mangohud-overlay.nso: $(OUT)/mangohud-overlay.elf
 	$(ELF2NSO) $< $@
 
 # --- Example Overlay 2: Sample C Mod ---

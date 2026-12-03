@@ -2,9 +2,9 @@
 # Top-level build for libinject (Switch 2):
 #   core/build/libmangohud_core.a         Portable frame stats & Dear ImGui core
 #   hook/deploy/subsdk9                   libinject in-game overlay host (NO MangoHud baked in)
-#   modules/build/mangohud.nso            Standalone MangoHud example overlay (/kaihen/modules/)
+#   modules/build/mangohud-overlay.nso    Standalone MangoHud example overlay (/kaihen/modules/)
 #   modules/build/sample_mod.nso          Standalone Sample C example overlay (/kaihen/modules/)
-#   overlay/build/mangohud.nso            Optional kaiHEN resident telemetry/config helper plugin
+#   overlay/build/libinject-plugin.nso    Resident kaiHEN telemetry/config helper plugin (/kaihen/plugins/)
 #   overlay/build/libinject-manager.nro   drako3d Dear ImGui libinject Overlay Manager NRO
 DEVKITPRO ?= /opt/devkitpro
 export DEVKITPRO

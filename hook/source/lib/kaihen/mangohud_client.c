@@ -58,8 +58,13 @@ static Result openPluginSession(void) {
     if (R_SUCCEEDED(rc)) {
         HenPluginName name;
         memset(&name, 0, sizeof(name));
-        memcpy(name.name, "mangohud", 8);
+        memcpy(name.name, "libinject-plugin", 16);
         rc = henOpenPlugin(&hen, &name, &s_Plugin);
+        if (R_FAILED(rc)) {
+            memset(&name, 0, sizeof(name));
+            memcpy(name.name, "mangohud", 8);
+            rc = henOpenPlugin(&hen, &name, &s_Plugin);
+        }
         serviceClose(&hen);
     }
     return rc;

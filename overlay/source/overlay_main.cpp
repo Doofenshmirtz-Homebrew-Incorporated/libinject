@@ -54,8 +54,13 @@ bool connectPlugin(Service* out_plugin) {
         return false;
 
     HenPluginName name{};
-    std::memcpy(name.name, "mangohud", 8);
+    std::memcpy(name.name, "libinject-plugin", 16);
     rc = henOpenPlugin(&hen, &name, out_plugin);
+    if (R_FAILED(rc)) {
+        name = {};
+        std::memcpy(name.name, "mangohud", 8);
+        rc = henOpenPlugin(&hen, &name, out_plugin);
+    }
     serviceClose(&hen);
     return R_SUCCEEDED(rc);
 }

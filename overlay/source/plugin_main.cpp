@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Resident kaiHEN plugin (/kaihen/plugins/mangohud.nso).
+// Resident kaiHEN helper plugin (/kaihen/plugins/libinject-plugin.nso).
 // Receives MangoHudFrameSample messages from the exlaunch-ounce subsdk9 hook,
 // polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
-// (Settings -> Plugins -> MangoHud) persisted to sdmc:/kaihen/config/mangohud-plugin.cfg.
+// persisted to sdmc:/kaihen/config/libinject-plugin.cfg.
 #include "../../common/mangohud_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
 #include "telemetry.hpp"
@@ -24,8 +24,9 @@ void __appExit(void) {}
 
 namespace {
 
-constexpr const char* kConfigPath       = "/kaihen/config/mangohud-plugin.cfg";
-constexpr const char* kLegacyConfigPath = "/kaihen/mangohud-plugin.cfg";
+constexpr const char* kConfigPath        = "/kaihen/config/libinject-plugin.cfg";
+constexpr const char* kLegacyConfigPath1 = "/kaihen/config/mangohud-plugin.cfg";
+constexpr const char* kLegacyConfigPath2 = "/kaihen/mangohud-plugin.cfg";
 
 enum SettingIndex {
     Set_Enabled   = 0,
@@ -76,7 +77,7 @@ void logPlugin(PluginContext* ctx, const char* msg) {
     if (!ctx || !ctx->sd_ok || !ctx->settings[Set_Logging].value) return;
     fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
     fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/logs"));
-    setFsPath("/kaihen/logs/mangohud-plugin.log");
+    setFsPath("/kaihen/logs/libinject-plugin.log");
     FsFile f{};
     if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
         fsFsCreateFile(&ctx->sd, g_fs_path, 0, 0);
@@ -125,7 +126,8 @@ void loadConfig(PluginContext* ctx) {
     FsFile f{};
     bool migrated = false;
     if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kConfigPath), FsOpenMode_Read, &f))) {
-        if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath), FsOpenMode_Read, &f))) {
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath1), FsOpenMode_Read, &f)) &&
+            R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath2), FsOpenMode_Read, &f))) {
             saveConfig(ctx);
             return;
         }

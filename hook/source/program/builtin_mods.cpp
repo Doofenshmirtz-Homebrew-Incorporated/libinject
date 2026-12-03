@@ -40,7 +40,7 @@ void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
 
     if (external_count == 0) {
         api->ui.text_colored(0.95f, 0.80f, 0.30f, 1.0f, "No external overlays loaded.");
-        api->ui.text_disabled("Enable overlays (e.g. mangohud.nso) in libinject Manager.");
+        api->ui.text_disabled("Enable overlays (e.g. mangohud-overlay.nso) in libinject Manager.");
     } else {
         for (int i = 0; i < total; ++i) {
             const HostEntrySummary& e = list[i];
@@ -229,7 +229,7 @@ void refreshLayeredFsModules() {
     g_lfs_loaded = true;
     g_lfs_available = mangohudClientGetLayeredFsModules(&g_lfs_mask);
     if (!g_lfs_available)
-        std::snprintf(g_lfs_status, sizeof(g_lfs_status), "Requires mangohud.nso plugin");
+        std::snprintf(g_lfs_status, sizeof(g_lfs_status), "Requires libinject-plugin.nso");
     else
         g_lfs_status[0] = '\0';
 }
