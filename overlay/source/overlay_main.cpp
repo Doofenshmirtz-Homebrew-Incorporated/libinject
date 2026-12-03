@@ -14,7 +14,7 @@
 
 #include <kaihen.h>
 #include <kaihen/plugin.h>
-#include <kaihen/plugin_settings.h>
+#include "kaihen_plugin_settings_compat.h"
 #include <switch.h>
 
 #include <algorithm>

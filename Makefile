@@ -9,10 +9,10 @@
 DEVKITPRO ?= /opt/devkitpro
 export DEVKITPRO
 
-# Auto-detect custom libokaihen (https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
-ifneq ($(wildcard third_party/libokaihen/include/kaihen/plugin_settings.h),)
+# Auto-detect libokaihen / libkaihen (works with both custom libokaihen and upstream kaiHEN)
+ifneq ($(wildcard third_party/libokaihen/include/kaihen.h),)
 KAIHEN_DIR ?= third_party/libokaihen
-else ifneq ($(wildcard ../libokaihen/include/kaihen/plugin_settings.h),)
+else ifneq ($(wildcard ../libokaihen/include/kaihen.h),)
 KAIHEN_DIR ?= ../libokaihen
 else
 KAIHEN_DIR ?= ../civ7-fs-kaihen/kaihen/libkaihen

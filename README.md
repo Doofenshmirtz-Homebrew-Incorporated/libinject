@@ -18,16 +18,17 @@ To build:
   - devkitA64 (tested with `aarch64-none-elf-gcc` 16.1.0)
   - libounce (`switch2_cpu.mk`, `switch_rules`, `switch.specs`, `-lounce`)
   - the usual tools: `elf2nso`, `elf2nro`, `nacptool`
-- Our custom [libokaihen](https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
-  (includes `<kaihen/plugin_settings.h>` and `build/libkaihen_plugin.a`; vanilla upstream
-  `kaiHEN`'s `libkaihen` does not include `plugin_settings.h`). Clone and build it next to
-  this repo (auto-detected at `../libokaihen` or `third_party/libokaihen`), or pass `KAIHEN_DIR`:
+- [libokaihen](https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
+  or stock upstream `kaiHEN`'s `libkaihen` (both work — `common/kaihen_plugin_settings_compat.h`
+  automatically falls back to an inline implementation when `<kaihen/plugin_settings.h>` is
+  absent). Clone and build it next to this repo (auto-detected at `../libokaihen` or
+  `third_party/libokaihen`), or pass `KAIHEN_DIR`:
   ```sh
   git clone https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git ../libokaihen
   make -C ../libokaihen
   make -j$(nproc)
-  # Or with a custom path (relative paths work; KAIHEN_INCLUDE defaults to $(KAIHEN_DIR)/include):
-  make KAIHEN_DIR=../libokaihen
+  # Or point at any libkaihen checkout (relative paths work):
+  make KAIHEN_DIR=../kaihen/libkaihen
   ```
 - Host `gcc`/`g++` with ASan/UBSan, only for `make test`.
 

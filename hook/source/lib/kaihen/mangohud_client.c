@@ -2,7 +2,7 @@
 #include "mangohud_client.h"
 
 #include <kaihen.h>
-#include <kaihen/plugin_settings.h>
+#include "../../../../common/kaihen_plugin_settings_compat.h"
 #include <string.h>
 
 static void copyStr(char* dst, size_t dst_sz, const char* src) {
