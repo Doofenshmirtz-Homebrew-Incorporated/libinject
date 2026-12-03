@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+// Host ASan/UBSan unit tests for libinject (OunceOverlay) C ABI:
+//   - Lazy registration before hostInit() (sibling subsdk init order safety)
+//   - Standalone config (int/bool/float) & Console log ring buffer (no plugin)
+//   - Always-on HUD canvas API (api->hud) driven by MangoHud example module
+//   - External C sample_mod.c + Dear ImGui 1.91.8 + Karla Base Hub rasterizer
+#include "../../include/libinject.h"
+#include "../../hook/source/program/overlay_host.hpp"
+#include "../../hook/source/program/builtin_mods.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+extern "C" void ounceOverlayModMain(const OunceOverlayApi* api);
+
+namespace {
+
+std::map<std::string, int32_t> g_mock_cfg;
+std::vector<std::string>       g_mock_logs;
+
+bool mockCfgGet(const char* mod_id, const char* key, int32_t def, int32_t* out) {
+    std::string k = std::string(mod_id) + "." + key;
+    auto it = g_mock_cfg.find(k);
+    if (it == g_mock_cfg.end()) {
+        if (out) *out = def;
+        return false;
+    }
+    if (out) *out = it->second;
+    return true;
+}
+
+bool mockCfgSet(const char* mod_id, const char* key, int32_t val) {
+    g_mock_cfg[std::string(mod_id) + "." + key] = val;
+    return true;
+}
+
+void mockLog(const char* line) {
+    g_mock_logs.emplace_back(line ? line : "");
+}
+
+uint32_t mockModCount() { return 2; }
+bool mockModInfo(uint32_t idx, uintptr_t* base, uint32_t* nsyms, bool* has_hash) {
+    if (idx >= 2) return false;
+    if (base) *base = 0x7100000000ULL + idx * 0x1000000ULL;
+    if (nsyms) *nsyms = idx == 0 ? 932u : 28673u;
+    if (has_hash) *has_hash = (idx == 1);
+    return true;
+}
+
+struct LifecycleProbe {
+    int inits = 0;
+    int shutdowns = 0;
+    int opens = 0;
+    int closes = 0;
+    int updates = 0;
+    int huds = 0;
+    int draws = 0;
+};
+
+void probeInit(const OunceOverlayApi* api, void* ud) {
+    static_cast<LifecycleProbe*>(ud)->inits++;
+    api->sys.log("probe", "Deferred init fired!");
+}
+void probeShut(const OunceOverlayApi*, void* ud)       { static_cast<LifecycleProbe*>(ud)->shutdowns++; }
+void probeOpen(const OunceOverlayApi*, void* ud)       { static_cast<LifecycleProbe*>(ud)->opens++; }
+void probeClose(const OunceOverlayApi*, void* ud)      { static_cast<LifecycleProbe*>(ud)->closes++; }
+void probeUpd(const OunceOverlayApi*, float, void* ud) { static_cast<LifecycleProbe*>(ud)->updates++; }
+void probeHud(const OunceOverlayApi*, void* ud)        { static_cast<LifecycleProbe*>(ud)->huds++; }
+void probeDraw(const OunceOverlayApi* api, void* ud) {
+    static_cast<LifecycleProbe*>(ud)->draws++;
+    api->ui.text("Probe entry active");
+}
+
+void testStandaloneNoPluginMode() {
+    // Verify config & Console logging work cleanly with ZERO plugin callbacks!
+    ounce_overlay::HostCallbacks empty_cbs{};
+    assert(ounce_overlay::hostInit(empty_cbs));
+    const LibInjectApi* api = libinjectGetApi(LIBINJECT_ABI_VERSION);
+    assert(api != nullptr);
+
+    assert(api->cfg.set_int("solo", "count", 42));
+    int32_t iv = 0;
+    assert(api->cfg.get_int("solo", "count", 0, &iv) && iv == 42);
+
+    assert(api->cfg.set_bool("solo", "enabled", true));
+    bool bv = false;
+    assert(api->cfg.get_bool("solo", "enabled", false, &bv) && bv);
+
+    assert(api->cfg.set_float("solo", "scale", 2.5f));
+    float fv = 0.0f;
+    assert(api->cfg.get_float("solo", "scale", 1.0f, &fv) && std::fabs(fv - 2.5f) < 1e-5f);
+
+    api->sys.clear_logs();
+    api->sys.log("solo", "Hello standalone console %d", 7);
+    assert(api->sys.get_log_count() == 1);
+    char line[128] = {};
+    assert(api->sys.get_log_line(0, line, sizeof(line)));
+    assert(std::strcmp(line, "[solo] Hello standalone console 7") == 0);
+    api->sys.clear_logs();
+    assert(api->sys.get_log_count() == 0);
+
+    ounce_overlay::hostShutdown();
+}
+
+} // namespace
+
+int main() {
+    testStandaloneNoPluginMode();
+
+    g_mock_cfg["mangohud.position"] = OUNCE_HUD_BOTTOM_LEFT;
+
+    // Simulate a sibling subsdk registering BEFORE hostInit() runs!
+    assert(libinjectGetApi(999) == nullptr);
+    const LibInjectApi* early_api = libinjectGetApi(LIBINJECT_ABI_VERSION);
+    assert(early_api != nullptr);
+    assert(early_api == ounceOverlayGetApi(OUNCE_OVERLAY_ABI_VERSION));
+
+    LifecycleProbe probe{};
+    OunceOverlayEntryDesc pd{};
+    pd.struct_size      = sizeof(pd);
+    pd.id               = "probe";
+    pd.title            = "Probe";
+    pd.flags            = OUNCE_ENTRY_HAS_MENU | OUNCE_ENTRY_HAS_HUD;
+    pd.sort_order       = 50; // after MangoHud (10) so MangoHud claims the primary HUD
+    pd.user_data        = &probe;
+    pd.on_init          = probeInit;
+    pd.on_shutdown      = probeShut;
+    pd.on_overlay_open  = probeOpen;
+    pd.on_overlay_close = probeClose;
+    pd.on_update        = probeUpd;
+    pd.on_draw_hud      = probeHud;
+    pd.on_draw_entry    = probeDraw;
+    const int probe_h = early_api->register_entry(&pd);
+    assert(probe_h >= 0);
+    assert(probe.inits == 0); // deferred until hostInit()
+
+    ounce_overlay::HostCallbacks cbs{};
+    cbs.log_line         = mockLog;
+    cbs.get_module_count = mockModCount;
+    cbs.get_module_info  = mockModInfo;
+    cbs.cfg_get_int      = mockCfgGet;
+    cbs.cfg_set_int      = mockCfgSet;
+
+    assert(ounce_overlay::hostInit(cbs));
+    assert(probe.inits == 1); // fired automatically by hostInit()!
+
+    const OunceOverlayApi* api = ounceOverlayGetApi(OUNCE_OVERLAY_ABI_VERSION);
+    assert(api != nullptr);
+    assert(api->abi_version == OUNCE_OVERLAY_ABI_VERSION);
+    assert(api->struct_size == sizeof(OunceOverlayApi));
+    assert(!api->is_overlay_open());
+
+    // Register built-in tabs (MangoHud example, Console, Inspector, Overlay).
+    ounce_overlay::registerBuiltinEntries(api, false);
+    assert(api->get_entry_count() == 5); // probe + 4 builtins
+
+    // Register external C sample_mod via ounceOverlayModMain().
+    ounceOverlayModMain(api);
+    assert(api->get_entry_count() == 6);
+
+    // Duplicate ID rejected.
+    OunceOverlayEntryDesc dup{};
+    dup.struct_size = sizeof(dup);
+    dup.id = "sample_mod";
+    dup.title = "Duplicate";
+    assert(api->register_entry(&dup) == -2);
+
+    // Feed frametimes into shared ring buffer and verify MangoHud HUD renders via api->hud!
+    float fps = 0, avg_ms = 0, low1 = 0, mn = 0, mx = 0;
+    for (int i = 0; i < 30; ++i)
+        ounce_overlay::hostRecordFrametimeUs(16667u, &fps, &avg_ms, &low1, &mn, &mx);
+    assert(fps > 59.0f && fps < 61.0f);
+
+    OunceFrameInfo fi{};
+    fi.fps_avg          = fps;
+    fi.frametime_avg_ms = avg_ms;
+    fi.fps_1pct_low     = low1;
+    fi.frametime_min_ms = mn;
+    fi.frametime_max_ms = mx;
+    fi.swapchain_width  = 3840;
+    fi.swapchain_height = 2160;
+    fi.swapchain_format = 0x3D;
+    fi.graphics_api     = 1;
+    fi.program_id       = 0x0400F43008C44001ULL;
+    fi.mem_used_bytes   = 2ULL * 1024 * 1024 * 1024;
+    fi.mem_total_bytes  = 9ULL * 1024 * 1024 * 1024;
+    OunceTelemetry tel{};
+
+    std::vector<uint8_t> hud_rgb(ounce_overlay::kHudMaxW * ounce_overlay::kHudMaxH * 3, 0);
+    std::vector<uint8_t> hub_rgb(ounce_overlay::kHubW * ounce_overlay::kHubH * 3, 0);
+
+    // Frame 1 (closed): HUD renders via MangoHud example module, Base Hub stays closed.
+    ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
+    int hud_w = 0, hud_h = 0, hud_corner = -1;
+    assert(ounce_overlay::hostRenderHud(hud_rgb.data(), &hud_w, &hud_h, &hud_corner));
+    assert(hud_w == 352 && hud_h > 100 && hud_corner == OUNCE_HUD_BOTTOM_LEFT);
+    assert(probe.updates == 1);
+    assert(probe.huds == 1);
+    assert(!ounce_overlay::hostRenderHub(hub_rgb.data()));
+
+    size_t hud_lit = 0;
+    for (int i = 0; i < hud_w * hud_h; ++i) {
+        if (hud_rgb[i * 3 + 0] != 2 || hud_rgb[i * 3 + 1] != 2 || hud_rgb[i * 3 + 2] != 2)
+            ++hud_lit;
+    }
+    assert(hud_lit > 2000);
+
+    // Frame 2 (+ & - pressed): opens Base Hub, fires on_overlay_open, renders non-blank RGB pixels.
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_PLUS | OUNCE_BTN_MINUS, 1.0f / 60.0f);
+    assert(api->is_overlay_open());
+    assert(probe.opens == 1);
+    assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+
+    // Switch through all 6 tabs via ZR and render every tab cleanly under ASan/UBSan!
+    for (int step = 0; step < 6; ++step) {
+        ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_ZR, 1.0f / 60.0f);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+        ounce_overlay::hostBeginFrame(fi, tel, 0, 1.0f / 60.0f);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+    }
+
+    size_t non_bg = 0;
+    for (size_t i = 0; i < hub_rgb.size(); i += 3) {
+        if (hub_rgb[i] != 14 || hub_rgb[i + 1] != 16 || hub_rgb[i + 2] != 20)
+            ++non_bg;
+    }
+    assert(non_bg > 50000);
+
+    // Verify Console ring buffer captured startup logs from probe, mangohud, and sample_mod.
+    assert(api->sys.get_log_count() >= 3);
+
+    // Press B to close Base Hub.
+    ounce_overlay::hostBeginFrame(fi, tel, OUNCE_BTN_B, 1.0f / 60.0f);
+    assert(!api->is_overlay_open());
+    assert(probe.closes == 1);
+
+    // Unregister probe -> fires on_shutdown.
+    api->unregister_entry(probe_h);
+    assert(probe.shutdowns == 1);
+
+    ounce_overlay::hostShutdown();
+    std::printf("PASS: libinject API + HUD canvas (%zu px) + Dear ImGui Base Hub (%zu px)\n",
+                hud_lit, non_bg);
+    return 0;
+}

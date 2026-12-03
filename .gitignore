@@ -1,0 +1,24 @@
+# Build directories and artifacts
+core/build/
+hook/build/
+hook/deploy/
+overlay/build/
+
+# Intermediate compiler/linker outputs
+*.o
+*.d
+*.a
+!third_party/drako3d/lib/libdrako3d.a
+*.elf
+*.nso
+*.nro
+*.nacp
+*.npdm
+*.lst
+*.map
+.map
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~

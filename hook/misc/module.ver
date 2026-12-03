@@ -1,0 +1,10 @@
+/* Export only the versioned libinject / OunceOverlay C ABI discovery symbols
+ * so sibling exlaunch-ounce subsdk mods can register entries without colliding
+ * with the game's sdk. */
+{
+    global:
+        ounceOverlayGetApi;
+        libinjectGetApi;
+    local:
+        *;
+};

@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: MIT
+// In-game NVN1 DMA compositor for libinject (OunceOverlay).
+// Module-agnostic: blits both the active module HUD canvas (api->hud) and the
+// compact 2-pane CET-style Base Hub (620x440, Dear ImGui 1.91.8 + Karla TTF)
+// via pure DMA (nvnCommandBufferCopyBufferToTexture) without touching game state.
+#include "nvn_hud.hpp"
+#include "overlay_host.hpp"
+#include "../lib/kaihen/mangohud_client.h"
+
+#include <cstdio>
+#include <cstring>
+#include <type_traits>
+
+namespace mangohud {
+
+namespace {
+
+constexpr int kMargin = 32;
+
+// Pool layout (total = 3136 KiB <= 3584 KiB = 3.5 MiB):
+//   [0..2)  HUD staging slots:  2 *  480 KiB =  960 KiB (360*340*4 =   489,600 B)
+//   [2..4)  Base Hub slots:     2 * 1072 KiB = 2144 KiB (620*440*4 = 1,091,200 B)
+//   [4..6)  Command memory:     2 *   16 KiB =   32 KiB
+// Note: For 8-Bpp HDR formats (RGBA16F / RGBX16F), HUD and Hub are blitted in
+// two horizontal strips (each half height) so they fit cleanly in the exact
+// same staging slots with zero extra memory!
+constexpr size_t kHudSlotBytes = 480 * 1024;
+constexpr size_t kHubSlotBytes = 1072 * 1024;
+constexpr size_t kCmdBytes     = 16 * 1024;
+constexpr size_t kPoolBytes    = 3584 * 1024;
+constexpr size_t kCtrlBytes    = 8 * 1024;
+
+// NVN1 C ABI types and constants.
+using NVNboolean       = uint8_t;
+using NVNbufferAddress = uint64_t;
+using NVNcommandHandle = uint64_t;
+
+constexpr int kNvnPoolFlagsCpuUncachedGpuCached = 0x02 | 0x20;
+constexpr int kNvnCopyFlagsNone                 = 0;
+constexpr int kNvnBarrierOrderFragments         = 0x04;
+
+// Official NVN1 color format enum values (32-bit SDR + 64-bit HDR).
+constexpr int kNvnFormatRGBA8     = 0x25;
+constexpr int kNvnFormatRGBA8sRGB = 0x26;
+constexpr int kNvnFormatRGBA16F   = 0x29;
+constexpr int kNvnFormatRGBX8     = 0x37;
+constexpr int kNvnFormatRGBX8sRGB = 0x38;
+constexpr int kNvnFormatRGBX16F   = 0x39;
+constexpr int kNvnFormatRGB10A2   = 0x3D;
+constexpr int kNvnFormatBGRX8     = 0x46;
+constexpr int kNvnFormatBGRA8     = 0x47;
+constexpr int kNvnFormatBGRX8sRGB = 0x48;
+constexpr int kNvnFormatBGRA8sRGB = 0x49;
+
+enum class PixelPacking {
+    RGBA8,
+    BGRA8,
+    RGB10A2,
+    RGBA16F,
+};
+
+struct NVNcopyRegion {
+    int xoffset;
+    int yoffset;
+    int zoffset;
+    int width;
+    int height;
+    int depth;
+};
+
+struct NvnProcs {
+    void (*memoryPoolBuilderSetDevice)(void*, const void*) = nullptr;
+    void (*memoryPoolBuilderSetDefaults)(void*) = nullptr;
+    void (*memoryPoolBuilderSetStorage)(void*, void*, size_t) = nullptr;
+    void (*memoryPoolBuilderSetFlags)(void*, int) = nullptr;
+    NVNboolean (*memoryPoolInitialize)(void*, const void*) = nullptr;
+    void (*memoryPoolFinalize)(void*) = nullptr;
+    NVNbufferAddress (*memoryPoolGetBufferAddress)(const void*) = nullptr;
+
+    NVNboolean (*commandBufferInitialize)(void*, const void*) = nullptr;
+    void (*commandBufferFinalize)(void*) = nullptr;
+    void (*commandBufferAddCommandMemory)(void*, const void*, ptrdiff_t, size_t) = nullptr;
+    void (*commandBufferAddControlMemory)(void*, void*, size_t) = nullptr;
+    void (*commandBufferBeginRecording)(void*) = nullptr;
+    NVNcommandHandle (*commandBufferEndRecording)(void*) = nullptr;
+    void (*commandBufferBarrier)(void*, int) = nullptr;
+    void (*commandBufferCopyBufferToTexture)(void*, NVNbufferAddress, const void*,
+                                             const void*, const NVNcopyRegion*, int) = nullptr;
+
+    void (*queueSubmitCommands)(void*, int, const NVNcommandHandle*) = nullptr;
+
+    int (*textureGetWidth)(const void*) = nullptr;
+    int (*textureGetHeight)(const void*) = nullptr;
+    int (*textureGetFormat)(const void*) = nullptr;
+};
+
+NvnProcs    g_nvn{};
+const void* g_last_device = nullptr;
+const void* g_gpu_device  = nullptr;
+bool        g_procs_ready = false;
+bool        g_gpu_inited  = false;
+bool        g_gpu_failed  = false;
+
+alignas(4096) uint8_t g_pool_backing[kPoolBytes];
+alignas(16)   uint8_t g_pool_obj[512];
+alignas(16)   uint8_t g_pool_builder[256];
+alignas(16)   uint8_t g_cmdbuf_obj[512];
+alignas(16)   uint8_t g_ctrl_mem[kCtrlBytes];
+NVNbufferAddress      g_pool_gpu_addr = 0;
+uint64_t              g_present_idx = 0;
+
+uint8_t g_hud_rgb[ounce_overlay::kHudMaxW * ounce_overlay::kHudMaxH * 3];
+uint8_t g_hub_rgb[ounce_overlay::kHubW * ounce_overlay::kHubH * 3];
+
+// Track up to 8 builders/windows/queues and up to 8 swapchain textures each.
+constexpr int kMaxTracked = 8;
+constexpr int kMaxTex     = 8;
+
+struct TrackedWindow {
+    const void* key = nullptr;
+    const void* device = nullptr;
+    void*       textures[kMaxTex] = {};
+    int         num_textures = 0;
+};
+
+struct TrackedQueue {
+    const void* key = nullptr;
+    const void* device = nullptr;
+};
+
+TrackedWindow g_win_builders[kMaxTracked]{};
+TrackedWindow g_windows[kMaxTracked]{};
+TrackedQueue  g_queue_builders[kMaxTracked]{};
+TrackedQueue  g_queues[kMaxTracked]{};
+
+inline uint16_t floatToHalf(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+inline uint16_t srgbByteToLinearHalf(uint8_t v) {
+    const float s = static_cast<float>(v) * (1.0f / 255.0f);
+    // Fast gamma 2.0 approximation for readable SDR-in-HDR UI (~80-120 nits).
+    return floatToHalf(s * s);
+}
+
+inline uint32_t packPixel32(uint8_t r, uint8_t g, uint8_t b, uint8_t a, PixelPacking pack) {
+    switch (pack) {
+    case PixelPacking::RGB10A2: {
+        const uint32_t r10 = (static_cast<uint32_t>(r) << 2) | (static_cast<uint32_t>(r) >> 6);
+        const uint32_t g10 = (static_cast<uint32_t>(g) << 2) | (static_cast<uint32_t>(g) >> 6);
+        const uint32_t b10 = (static_cast<uint32_t>(b) << 2) | (static_cast<uint32_t>(b) >> 6);
+        const uint32_t a2  = static_cast<uint32_t>(a) >> 6;
+        return r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
+    }
+    case PixelPacking::BGRA8:
+        return static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8) |
+               (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(a) << 24);
+    case PixelPacking::RGBA8:
+    default:
+        return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+               (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+    }
+}
+
+void packRgbToStaging32(const uint8_t* src, uint32_t* dst, int pixels, PixelPacking pack) {
+    for (int i = 0; i < pixels; ++i) {
+        dst[i] = packPixel32(src[0], src[1], src[2], 240, pack);
+        src += 3;
+    }
+}
+
+void packRgbToStaging64(const uint8_t* src, uint16_t* dst, int pixels) {
+    const uint16_t a_half = floatToHalf(1.0f);
+    for (int i = 0; i < pixels; ++i) {
+        dst[0] = srgbByteToLinearHalf(src[0]);
+        dst[1] = srgbByteToLinearHalf(src[1]);
+        dst[2] = srgbByteToLinearHalf(src[2]);
+        dst[3] = a_half;
+        src += 3;
+        dst += 4;
+    }
+}
+
+bool initGpuResources(const void* active_device) {
+    if (!g_procs_ready || !active_device)
+        return false;
+
+    if (g_gpu_inited && g_gpu_device == active_device)
+        return true;
+
+    if (g_gpu_inited && g_gpu_device != active_device) {
+        // Active swapchain moved to a new NVNdevice (e.g., after movie player teardown).
+        if (g_nvn.commandBufferFinalize)
+            g_nvn.commandBufferFinalize(g_cmdbuf_obj);
+        if (g_nvn.memoryPoolFinalize)
+            g_nvn.memoryPoolFinalize(g_pool_obj);
+        g_gpu_inited = false;
+        g_gpu_failed = false;
+        g_gpu_device = nullptr;
+    }
+
+    if (g_gpu_failed)
+        return false;
+
+    std::memset(g_pool_obj, 0, sizeof(g_pool_obj));
+    std::memset(g_pool_builder, 0, sizeof(g_pool_builder));
+    std::memset(g_cmdbuf_obj, 0, sizeof(g_cmdbuf_obj));
+
+    g_nvn.memoryPoolBuilderSetDefaults(g_pool_builder);
+    g_nvn.memoryPoolBuilderSetDevice(g_pool_builder, active_device);
+    g_nvn.memoryPoolBuilderSetStorage(g_pool_builder, g_pool_backing, kPoolBytes);
+    g_nvn.memoryPoolBuilderSetFlags(g_pool_builder, kNvnPoolFlagsCpuUncachedGpuCached);
+
+    if (!g_nvn.memoryPoolInitialize(g_pool_obj, g_pool_builder)) {
+        g_gpu_failed = true;
+        mangohudClientLog("nvn_hud: memoryPoolInitialize failed");
+        return false;
+    }
+
+    g_pool_gpu_addr = g_nvn.memoryPoolGetBufferAddress(g_pool_obj);
+    if (g_pool_gpu_addr == 0) {
+        g_gpu_failed = true;
+        mangohudClientLog("nvn_hud: pool gpu addr is 0");
+        return false;
+    }
+
+    if (!g_nvn.commandBufferInitialize(g_cmdbuf_obj, active_device)) {
+        g_gpu_failed = true;
+        mangohudClientLog("nvn_hud: commandBufferInitialize failed");
+        return false;
+    }
+
+    g_gpu_device = active_device;
+    g_gpu_inited = true;
+    mangohudClientLog("nvn_hud: libinject compositor initialized OK");
+    return true;
+}
+
+TrackedWindow* findWindowSlot(const void* window) {
+    if (!window) return nullptr;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_windows[i].key == window)
+            return &g_windows[i];
+    }
+    return nullptr;
+}
+
+const void* findQueueDevice(const void* queue) {
+    if (!queue) return nullptr;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_queues[i].key == queue && g_queues[i].device)
+            return g_queues[i].device;
+    }
+    return nullptr;
+}
+
+void* findWindowTexture(void* window, int texture_index, const void** out_device) {
+    if (out_device) *out_device = nullptr;
+    if (!window || texture_index < 0 || texture_index >= kMaxTex)
+        return nullptr;
+    if (TrackedWindow* w = findWindowSlot(window)) {
+        if (out_device) *out_device = w->device;
+        if (texture_index < w->num_textures)
+            return w->textures[texture_index];
+    }
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_win_builders[i].key && texture_index < g_win_builders[i].num_textures) {
+            if (out_device && !*out_device) *out_device = g_win_builders[i].device;
+            return g_win_builders[i].textures[texture_index];
+        }
+    }
+    return nullptr;
+}
+
+void blitPanelFp16Strips(void* queue, void* dst_tex, size_t staging_off, size_t cmd_off,
+                         const uint8_t* rgb, int w, int h, int dst_x, int dst_y) {
+    const int half_h = h / 2;
+    const int strip_heights[2] = { half_h, h - half_h };
+    const int strip_yoffs[2]   = { 0, half_h };
+
+    for (int s = 0; s < 2; ++s) {
+        if (strip_heights[s] <= 0) continue;
+        packRgbToStaging64(rgb + static_cast<size_t>(strip_yoffs[s]) * static_cast<size_t>(w) * 3u,
+                           reinterpret_cast<uint16_t*>(g_pool_backing + staging_off),
+                           w * strip_heights[s]);
+        __asm__ volatile("dsb sy" ::: "memory");
+
+        g_nvn.commandBufferAddCommandMemory(g_cmdbuf_obj, g_pool_obj, static_cast<ptrdiff_t>(cmd_off), kCmdBytes);
+        g_nvn.commandBufferAddControlMemory(g_cmdbuf_obj, g_ctrl_mem, kCtrlBytes);
+        g_nvn.commandBufferBeginRecording(g_cmdbuf_obj);
+        if (g_nvn.commandBufferBarrier)
+            g_nvn.commandBufferBarrier(g_cmdbuf_obj, kNvnBarrierOrderFragments);
+        const NVNcopyRegion region = { dst_x, dst_y + strip_yoffs[s], 0, w, strip_heights[s], 1 };
+        g_nvn.commandBufferCopyBufferToTexture(
+            g_cmdbuf_obj, g_pool_gpu_addr + staging_off, dst_tex, nullptr, &region, kNvnCopyFlagsNone);
+        const NVNcommandHandle handle = g_nvn.commandBufferEndRecording(g_cmdbuf_obj);
+        g_nvn.queueSubmitCommands(queue, 1, &handle);
+    }
+}
+
+} // namespace
+
+bool nvnHudMenuIsOpen() {
+    return ounce_overlay::hostIsOverlayOpen();
+}
+
+void nvnHudTrackDeviceInit(void* device) {
+    if (device)
+        g_last_device = device;
+}
+
+void nvnHudInitProcs(const void* device, NvnGetProcFn get_proc) {
+    if (device)
+        g_last_device = device;
+    if (g_procs_ready || !get_proc)
+        return;
+
+    auto load = [&](auto& dst, const char* name) {
+        if (!dst) {
+            using FnType = std::remove_reference_t<decltype(dst)>;
+            dst = reinterpret_cast<FnType>(get_proc(device, name));
+        }
+    };
+
+    load(g_nvn.memoryPoolBuilderSetDevice,       "nvnMemoryPoolBuilderSetDevice");
+    load(g_nvn.memoryPoolBuilderSetDefaults,     "nvnMemoryPoolBuilderSetDefaults");
+    load(g_nvn.memoryPoolBuilderSetStorage,      "nvnMemoryPoolBuilderSetStorage");
+    load(g_nvn.memoryPoolBuilderSetFlags,        "nvnMemoryPoolBuilderSetFlags");
+    load(g_nvn.memoryPoolInitialize,             "nvnMemoryPoolInitialize");
+    load(g_nvn.memoryPoolFinalize,               "nvnMemoryPoolFinalize");
+    load(g_nvn.memoryPoolGetBufferAddress,       "nvnMemoryPoolGetBufferAddress");
+
+    load(g_nvn.commandBufferInitialize,          "nvnCommandBufferInitialize");
+    load(g_nvn.commandBufferFinalize,            "nvnCommandBufferFinalize");
+    load(g_nvn.commandBufferAddCommandMemory,    "nvnCommandBufferAddCommandMemory");
+    load(g_nvn.commandBufferAddControlMemory,    "nvnCommandBufferAddControlMemory");
+    load(g_nvn.commandBufferBeginRecording,      "nvnCommandBufferBeginRecording");
+    load(g_nvn.commandBufferEndRecording,        "nvnCommandBufferEndRecording");
+    load(g_nvn.commandBufferBarrier,             "nvnCommandBufferBarrier");
+    load(g_nvn.commandBufferCopyBufferToTexture, "nvnCommandBufferCopyBufferToTexture");
+
+    load(g_nvn.queueSubmitCommands,              "nvnQueueSubmitCommands");
+    load(g_nvn.textureGetWidth,                  "nvnTextureGetWidth");
+    load(g_nvn.textureGetHeight,                 "nvnTextureGetHeight");
+    load(g_nvn.textureGetFormat,                 "nvnTextureGetFormat");
+
+    g_procs_ready =
+        g_nvn.memoryPoolBuilderSetDevice &&
+        g_nvn.memoryPoolBuilderSetDefaults &&
+        g_nvn.memoryPoolBuilderSetStorage &&
+        g_nvn.memoryPoolBuilderSetFlags &&
+        g_nvn.memoryPoolInitialize &&
+        g_nvn.memoryPoolGetBufferAddress &&
+        g_nvn.commandBufferInitialize &&
+        g_nvn.commandBufferAddCommandMemory &&
+        g_nvn.commandBufferAddControlMemory &&
+        g_nvn.commandBufferBeginRecording &&
+        g_nvn.commandBufferEndRecording &&
+        g_nvn.commandBufferCopyBufferToTexture &&
+        g_nvn.queueSubmitCommands;
+}
+
+void nvnHudTrackWindowBuilderDevice(void* builder, const void* device) {
+    if (!builder || !device)
+        return;
+    g_last_device = device;
+    int slot = -1;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_win_builders[i].key == builder || g_win_builders[i].key == nullptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    if (g_win_builders[slot].key != builder) {
+        g_win_builders[slot] = TrackedWindow{};
+        g_win_builders[slot].key = builder;
+    }
+    g_win_builders[slot].device = device;
+}
+
+void nvnHudTrackWindowBuilderTextures(void* builder, int num_textures, void* const* textures) {
+    if (!builder || !textures || num_textures <= 0)
+        return;
+    int slot = -1;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_win_builders[i].key == builder || g_win_builders[i].key == nullptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    if (g_win_builders[slot].key != builder) {
+        g_win_builders[slot] = TrackedWindow{};
+        g_win_builders[slot].key = builder;
+    }
+    g_win_builders[slot].num_textures = num_textures < kMaxTex ? num_textures : kMaxTex;
+    for (int t = 0; t < g_win_builders[slot].num_textures; ++t)
+        g_win_builders[slot].textures[t] = textures[t];
+}
+
+void nvnHudTrackWindowInit(void* window, const void* builder) {
+    if (!window || !builder)
+        return;
+    const TrackedWindow* src = nullptr;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_win_builders[i].key == builder) {
+            src = &g_win_builders[i];
+            break;
+        }
+    }
+    if (!src) return;
+    int slot = -1;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_windows[i].key == window || g_windows[i].key == nullptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    g_windows[slot] = *src;
+    g_windows[slot].key = window;
+}
+
+void nvnHudTrackQueueBuilderDevice(void* builder, const void* device) {
+    if (!builder || !device)
+        return;
+    g_last_device = device;
+    int slot = -1;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_queue_builders[i].key == builder || g_queue_builders[i].key == nullptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    g_queue_builders[slot].key    = builder;
+    g_queue_builders[slot].device = device;
+}
+
+void nvnHudTrackQueueInit(void* queue, const void* builder) {
+    if (!queue || !builder)
+        return;
+    const void* dev = nullptr;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_queue_builders[i].key == builder) {
+            dev = g_queue_builders[i].device;
+            break;
+        }
+    }
+    if (!dev) return;
+    int slot = -1;
+    for (int i = 0; i < kMaxTracked; ++i) {
+        if (g_queues[i].key == queue || g_queues[i].key == nullptr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) slot = 0;
+    g_queues[slot].key    = queue;
+    g_queues[slot].device = dev;
+}
+
+void nvnHudRender(void* queue, void* window, int texture_index,
+                  uint32_t dt_us, const MangoHudTelemetry& tel,
+                  uint64_t mem_used_bytes, uint64_t mem_total_bytes,
+                  uint64_t buttons,
+                  uint16_t* out_width, uint16_t* out_height) {
+    float fps = 0.0f, avg_ms = 0.0f, low1_fps = 0.0f, min_ms = 0.0f, max_ms = 0.0f;
+    ounce_overlay::hostRecordFrametimeUs(dt_us, &fps, &avg_ms, &low1_fps, &min_ms, &max_ms);
+
+    const void* win_device = nullptr;
+    void* dst_tex = (queue && window) ? findWindowTexture(window, texture_index, &win_device) : nullptr;
+    const void* active_device = win_device ? win_device : findQueueDevice(queue);
+    if (!active_device) active_device = g_last_device;
+
+    const int tex_w = (dst_tex && g_nvn.textureGetWidth) ? g_nvn.textureGetWidth(dst_tex) : 0;
+    const int tex_h = (dst_tex && g_nvn.textureGetHeight) ? g_nvn.textureGetHeight(dst_tex) : 0;
+    const int fmt   = (dst_tex && g_nvn.textureGetFormat) ? g_nvn.textureGetFormat(dst_tex) : kNvnFormatRGBA8;
+    if (out_width)  *out_width  = static_cast<uint16_t>(tex_w > 0 ? tex_w : 0);
+    if (out_height) *out_height = static_cast<uint16_t>(tex_h > 0 ? tex_h : 0);
+
+    // Step libinject host frame + registered module callbacks.
+    OunceFrameInfo fi{};
+    fi.fps_avg          = fps;
+    fi.frametime_avg_ms = avg_ms;
+    fi.fps_1pct_low     = low1_fps;
+    fi.frametime_min_ms = min_ms;
+    fi.frametime_max_ms = max_ms;
+    fi.swapchain_width  = static_cast<uint32_t>(tex_w > 0 ? tex_w : 0);
+    fi.swapchain_height = static_cast<uint32_t>(tex_h > 0 ? tex_h : 0);
+    fi.swapchain_format = static_cast<uint32_t>(fmt);
+    fi.graphics_api     = 1; // NVN1
+    fi.program_id       = mangohudClientQueryProgramId();
+    fi.mem_used_bytes   = mem_used_bytes;
+    fi.mem_total_bytes  = mem_total_bytes;
+    fi.frame_count      = g_present_idx;
+
+    OunceTelemetry ot{};
+    static_assert(sizeof(OunceTelemetry) == sizeof(MangoHudTelemetry), "telemetry layout match");
+    std::memcpy(&ot, &tel, sizeof(ot));
+
+    const float dt_sec = dt_us > 0 ? (static_cast<float>(dt_us) * 1e-6f) : (1.0f / 60.0f);
+    ounce_overlay::hostBeginFrame(fi, ot, buttons, dt_sec);
+
+    int hud_w = 0, hud_h = 0, hud_corner = OUNCE_HUD_TOP_LEFT;
+    const bool want_hud = ounce_overlay::hostRenderHud(g_hud_rgb, &hud_w, &hud_h, &hud_corner);
+    const bool want_hub = ounce_overlay::hostIsOverlayOpen();
+
+    if (!want_hub && !want_hud)
+        return;
+    if (!dst_tex)
+        return;
+
+    static bool s_diag_logged = false;
+    if (!s_diag_logged) {
+        s_diag_logged = true;
+        char line[64];
+        std::snprintf(line, sizeof(line), "nvn_hud: procs=%d tex=%dx%d fmt=0x%x dev=%d",
+                      g_procs_ready ? 1 : 0, tex_w, tex_h, fmt, active_device ? 1 : 0);
+        mangohudClientLog(line);
+    }
+
+    PixelPacking pack = PixelPacking::RGBA8;
+    if (fmt == kNvnFormatRGB10A2) {
+        pack = PixelPacking::RGB10A2;
+    } else if (fmt == kNvnFormatRGBA16F || fmt == kNvnFormatRGBX16F) {
+        pack = PixelPacking::RGBA16F;
+    } else if (fmt == kNvnFormatBGRA8 || fmt == kNvnFormatBGRA8sRGB ||
+               fmt == kNvnFormatBGRX8 || fmt == kNvnFormatBGRX8sRGB) {
+        pack = PixelPacking::BGRA8;
+    } else if (fmt == kNvnFormatRGBA8 || fmt == kNvnFormatRGBA8sRGB ||
+               fmt == kNvnFormatRGBX8 || fmt == kNvnFormatRGBX8sRGB) {
+        pack = PixelPacking::RGBA8;
+    } else {
+        static bool s_fmt_logged = false;
+        if (!s_fmt_logged) {
+            s_fmt_logged = true;
+            char line[64];
+            std::snprintf(line, sizeof(line), "nvn_hud: unsupported fmt=0x%x", fmt);
+            mangohudClientLog(line);
+        }
+        return;
+    }
+
+    if (!initGpuResources(active_device))
+        return;
+
+    const uint32_t slot = static_cast<uint32_t>(g_present_idx++) & 1u;
+    const size_t hud_off = static_cast<size_t>(slot) * kHudSlotBytes;
+    const size_t hub_off = 2 * kHudSlotBytes + static_cast<size_t>(slot) * kHubSlotBytes;
+    const size_t cmd_off = 2 * kHudSlotBytes + 2 * kHubSlotBytes + static_cast<size_t>(slot) * kCmdBytes;
+
+    const bool draw_hud = want_hud && hud_w > 0 && hud_h > 0 &&
+                          tex_w >= hud_w + kMargin && tex_h >= hud_h + kMargin;
+    bool draw_hub = false;
+    if (want_hub && tex_w >= ounce_overlay::kHubW + kMargin && tex_h >= ounce_overlay::kHubH + kMargin)
+        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb);
+
+    if (!draw_hud && !draw_hub)
+        return;
+
+    int hx = kMargin;
+    int hy = kMargin;
+    if (hud_corner == OUNCE_HUD_TOP_RIGHT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
+        hx = tex_w - hud_w - kMargin;
+    if (hud_corner == OUNCE_HUD_BOTTOM_LEFT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
+        hy = tex_h - hud_h - kMargin;
+
+    const int mx = (tex_w - ounce_overlay::kHubW) / 2;
+    const int my = (tex_h - ounce_overlay::kHubH) / 2;
+
+    if (pack == PixelPacking::RGBA16F) {
+        // 8-Bpp HDR path: submit in two half-height strips so existing staging slots suffice.
+        if (draw_hud)
+            blitPanelFp16Strips(queue, dst_tex, hud_off, cmd_off, g_hud_rgb, hud_w, hud_h, hx, hy);
+        if (draw_hub)
+            blitPanelFp16Strips(queue, dst_tex, hub_off, cmd_off, g_hub_rgb,
+                                ounce_overlay::kHubW, ounce_overlay::kHubH, mx, my);
+        return;
+    }
+
+    if (draw_hud) {
+        packRgbToStaging32(g_hud_rgb,
+                           reinterpret_cast<uint32_t*>(g_pool_backing + hud_off),
+                           hud_w * hud_h, pack);
+    }
+    if (draw_hub) {
+        packRgbToStaging32(g_hub_rgb,
+                           reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
+                           ounce_overlay::kHubW * ounce_overlay::kHubH, pack);
+    }
+
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    g_nvn.commandBufferAddCommandMemory(g_cmdbuf_obj, g_pool_obj, static_cast<ptrdiff_t>(cmd_off), kCmdBytes);
+    g_nvn.commandBufferAddControlMemory(g_cmdbuf_obj, g_ctrl_mem, kCtrlBytes);
+    g_nvn.commandBufferBeginRecording(g_cmdbuf_obj);
+    if (g_nvn.commandBufferBarrier)
+        g_nvn.commandBufferBarrier(g_cmdbuf_obj, kNvnBarrierOrderFragments);
+
+    if (draw_hud) {
+        const NVNcopyRegion hud_region = { hx, hy, 0, hud_w, hud_h, 1 };
+        g_nvn.commandBufferCopyBufferToTexture(
+            g_cmdbuf_obj, g_pool_gpu_addr + hud_off, dst_tex, nullptr, &hud_region, kNvnCopyFlagsNone);
+    }
+
+    if (draw_hub) {
+        const NVNcopyRegion hub_region = { mx, my, 0, ounce_overlay::kHubW, ounce_overlay::kHubH, 1 };
+        g_nvn.commandBufferCopyBufferToTexture(
+            g_cmdbuf_obj, g_pool_gpu_addr + hub_off, dst_tex, nullptr, &hub_region, kNvnCopyFlagsNone);
+    }
+
+    const NVNcommandHandle handle = g_nvn.commandBufferEndRecording(g_cmdbuf_obj);
+    g_nvn.queueSubmitCommands(queue, 1, &handle);
+}
+
+} // namespace mangohud

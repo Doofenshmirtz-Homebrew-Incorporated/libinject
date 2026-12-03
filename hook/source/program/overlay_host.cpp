@@ -1,0 +1,1175 @@
+// SPDX-License-Identifier: MIT
+#include "overlay_host.hpp"
+#include "imgui_font_karla.hpp"
+#include "mangohud_font.hpp"
+#include "imgui.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+namespace ounce_overlay {
+
+namespace {
+
+// 3.5 MiB static free-list arena for Dear ImGui (subsdk9 has no libc heap).
+constexpr size_t kArenaBytes = 3584 * 1024;
+alignas(16) uint8_t g_arena[kArenaBytes];
+
+struct BlockHeader {
+    size_t       size;
+    BlockHeader* next;
+    bool         used;
+};
+
+BlockHeader* g_arena_head = nullptr;
+
+void arenaReset() {
+    g_arena_head = reinterpret_cast<BlockHeader*>(g_arena);
+    g_arena_head->size = kArenaBytes - sizeof(BlockHeader);
+    g_arena_head->next = nullptr;
+    g_arena_head->used = false;
+}
+
+void* arenaAlloc(size_t sz, void*) {
+    if (!g_arena_head) arenaReset();
+    sz = (sz + 15u) & ~static_cast<size_t>(15u);
+    if (sz == 0) sz = 16;
+
+    for (BlockHeader* b = g_arena_head; b; b = b->next) {
+        if (!b->used && b->size >= sz) {
+            if (b->size >= sz + sizeof(BlockHeader) + 32) {
+                auto* split = reinterpret_cast<BlockHeader*>(
+                    reinterpret_cast<uint8_t*>(b) + sizeof(BlockHeader) + sz);
+                split->size = b->size - sz - sizeof(BlockHeader);
+                split->next = b->next;
+                split->used = false;
+                b->size = sz;
+                b->next = split;
+            }
+            b->used = true;
+            return reinterpret_cast<uint8_t*>(b) + sizeof(BlockHeader);
+        }
+    }
+    return nullptr;
+}
+
+void arenaFree(void* ptr, void*) {
+    if (!ptr || !g_arena_head) return;
+    auto* b = reinterpret_cast<BlockHeader*>(
+        static_cast<uint8_t*>(ptr) - sizeof(BlockHeader));
+    b->used = false;
+    for (BlockHeader* cur = g_arena_head; cur && cur->next;) {
+        if (!cur->used && !cur->next->used) {
+            cur->size += sizeof(BlockHeader) + cur->next->size;
+            cur->next = cur->next->next;
+        } else {
+            cur = cur->next;
+        }
+    }
+}
+
+struct EntrySlot {
+    bool                  active = false;
+    bool                  init_called = false;
+    uint32_t              reg_seq = 0;
+    char                  id[40] = {};
+    char                  title[48] = {};
+    char                  version[24] = {};
+    char                  author[40] = {};
+    OunceOverlayEntryDesc desc{};
+};
+
+HostCallbacks  g_cbs{};
+EntrySlot      g_entries[OUNCE_OVERLAY_MAX_ENTRIES]{};
+uint32_t       g_reg_seq = 0;
+int            g_selected_slot = -1;
+
+bool           g_inited = false;
+bool           g_overlay_open = false;
+bool           g_combo_latched = false;
+uint64_t       g_buttons = 0;
+uint64_t       g_prev_buttons = 0;
+uint64_t       g_buttons_pressed = 0;
+float          g_last_dt = 1.0f / 60.0f;
+
+OunceFrameInfo g_frame_info{};
+OunceTelemetry g_telemetry{};
+
+unsigned char* g_font_alpha = nullptr;
+int            g_font_w = 0;
+int            g_font_h = 0;
+
+// Shared 120-sample frametime history ring buffer (milliseconds).
+constexpr int kHistSize = 120;
+float g_ft_hist[kHistSize] = {};
+int   g_ft_head = 0;
+int   g_ft_count = 0;
+
+// Built-in in-game Console / Log circular ring buffer (works with zero kaiHEN plugin!).
+constexpr uint32_t kLogCapacity = 128;
+constexpr size_t   kLogLineMax  = 160;
+char     g_log_ring[kLogCapacity][kLogLineMax]{};
+uint32_t g_log_head  = 0;
+uint32_t g_log_count = 0;
+
+void copyBounded(char* dst, size_t dst_sz, const char* src) {
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    const size_t n = strnlen(src, dst_sz - 1);
+    if (n > 0) std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void pushLogLine(const char* line) {
+    if (!line) return;
+    copyBounded(g_log_ring[g_log_head], kLogLineMax, line);
+    g_log_head = (g_log_head + 1u) % kLogCapacity;
+    if (g_log_count < kLogCapacity)
+        ++g_log_count;
+}
+
+// Standalone in-memory KV config store (automatically backed by SDMC plugin when connected).
+constexpr size_t kCfgCapacity = 128;
+struct CfgSlot {
+    bool    used = false;
+    char    mod_id[24] = {};
+    char    key[24] = {};
+    int32_t val = 0;
+};
+CfgSlot g_cfg_slots[kCfgCapacity]{};
+
+CfgSlot* findCfgSlot(const char* mod_id, const char* key) {
+    for (auto& s : g_cfg_slots) {
+        if (s.used && std::strcmp(s.mod_id, mod_id) == 0 && std::strcmp(s.key, key) == 0)
+            return &s;
+    }
+    return nullptr;
+}
+
+void storeCfgSlot(const char* mod_id, const char* key, int32_t val) {
+    if (CfgSlot* existing = findCfgSlot(mod_id, key)) {
+        existing->val = val;
+        return;
+    }
+    for (auto& s : g_cfg_slots) {
+        if (!s.used) {
+            s.used = true;
+            copyBounded(s.mod_id, sizeof(s.mod_id), mod_id);
+            copyBounded(s.key, sizeof(s.key), key);
+            s.val = val;
+            return;
+        }
+    }
+}
+
+// Active HUD canvas state during hostRenderHud().
+uint8_t* g_hud_rgb    = nullptr;
+bool     g_hud_active = false;
+int      g_hud_w      = 0;
+int      g_hud_h      = 0;
+int      g_hud_corner = OUNCE_HUD_TOP_LEFT;
+
+inline void unpackRgb(uint32_t rgb, uint8_t* r, uint8_t* g, uint8_t* b) {
+    *r = static_cast<uint8_t>((rgb >> 16) & 0xFFu);
+    *g = static_cast<uint8_t>((rgb >> 8)  & 0xFFu);
+    *b = static_cast<uint8_t>((rgb >> 0)  & 0xFFu);
+}
+
+inline void blendHudPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t alpha) {
+    if (!g_hud_active || !g_hud_rgb || x < 0 || y < 0 || x >= g_hud_w || y >= g_hud_h || alpha == 0)
+        return;
+    uint8_t* p = g_hud_rgb + (y * g_hud_w + x) * 3;
+    if (alpha == 255) {
+        p[0] = r;
+        p[1] = g;
+        p[2] = b;
+        return;
+    }
+    const uint32_t a  = alpha;
+    const uint32_t ia = 255u - a;
+    p[0] = static_cast<uint8_t>((p[0] * ia + r * a + 127u) / 255u);
+    p[1] = static_cast<uint8_t>((p[1] * ia + g * a + 127u) / 255u);
+    p[2] = static_cast<uint8_t>((p[2] * ia + b * a + 127u) / 255u);
+}
+
+bool hudBeginPanel(int width, int height, int corner, uint32_t bg_rgb) {
+    if (!g_hud_rgb || g_hud_active || width <= 0 || height <= 0)
+        return false;
+    g_hud_w = std::clamp(width, 16, kHudMaxW);
+    g_hud_h = std::clamp(height, 16, kHudMaxH);
+    g_hud_corner = (corner >= 0 && corner <= 3) ? corner : OUNCE_HUD_TOP_LEFT;
+    g_hud_active = true;
+
+    uint8_t r, g, b;
+    unpackRgb(bg_rgb, &r, &g, &b);
+    const int n = g_hud_w * g_hud_h;
+    for (int i = 0; i < n; ++i) {
+        g_hud_rgb[i * 3 + 0] = r;
+        g_hud_rgb[i * 3 + 1] = g;
+        g_hud_rgb[i * 3 + 2] = b;
+    }
+    return true;
+}
+
+void hudFillRect(int x, int y, int w, int h, uint32_t rgb, uint8_t alpha) {
+    if (!g_hud_active || w <= 0 || h <= 0) return;
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(g_hud_w, x + w);
+    const int y1 = std::min(g_hud_h, y + h);
+    for (int py = y0; py < y1; ++py)
+        for (int px = x0; px < x1; ++px)
+            blendHudPixel(px, py, r, g, b, alpha);
+}
+
+void hudDrawLine(int x0, int y0, int x1, int y1, uint32_t rgb, int thickness) {
+    if (!g_hud_active) return;
+    if (thickness < 1) thickness = 1;
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    const int dx = x1 >= x0 ? (x1 - x0) : (x0 - x1);
+    const int dy = y1 >= y0 ? (y1 - y0) : (y0 - y1);
+    const int sx = x0 < x1 ? 1 : -1;
+    const int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    while (true) {
+        for (int oy = 0; oy < thickness; ++oy)
+            for (int ox = 0; ox < thickness; ++ox)
+                blendHudPixel(x0 + ox, y0 + oy, r, g, b, 255);
+        if (x0 == x1 && y0 == y1)
+            break;
+        const int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+
+int hudMeasureText(const char* s, bool small_font) {
+    if (!s) return 0;
+    const mangohud::AaGlyph* glyphs = small_font ? mangohud::kFont18Glyphs : mangohud::kFont24Glyphs;
+    int w = 0;
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c == 0xC2 && static_cast<unsigned char>(s[1]) == 0xB0) {
+            c = 127;
+            ++s;
+        }
+        if (c < 32 || c > 127) c = ' ';
+        w += glyphs[c - 32].advance;
+    }
+    return w;
+}
+
+void hudDrawTextRaw(int x, int y, const char* s, uint8_t r, uint8_t g, uint8_t b, bool small_font) {
+    if (!g_hud_active || !s) return;
+    const mangohud::AaGlyph* glyphs = small_font ? mangohud::kFont18Glyphs : mangohud::kFont24Glyphs;
+    const uint8_t* alpha_atlas = small_font ? mangohud::kFont18Alpha : mangohud::kFont24Alpha;
+    int pen_x = x;
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c == 0xC2 && static_cast<unsigned char>(s[1]) == 0xB0) {
+            c = 127;
+            ++s;
+        }
+        if (c < 32 || c > 127) c = ' ';
+        const mangohud::AaGlyph& gl = glyphs[c - 32];
+        if (gl.w > 0 && gl.h > 0) {
+            const uint8_t* src = alpha_atlas + gl.offset;
+            for (int gy = 0; gy < gl.h; ++gy) {
+                for (int gx = 0; gx < gl.w; ++gx) {
+                    const uint8_t a = src[gy * gl.w + gx];
+                    if (a)
+                        blendHudPixel(pen_x + gl.xoff + gx, y + gl.yoff + gy, r, g, b, a);
+                }
+            }
+        }
+        pen_x += gl.advance;
+    }
+}
+
+void hudDrawText(int x, int y, const char* text, uint32_t rgb, bool small_font) {
+    if (!g_hud_active || !text) return;
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    hudDrawTextRaw(x + 1, y + 1, text, 0, 0, 0, small_font);
+    hudDrawTextRaw(x, y, text, r, g, b, small_font);
+}
+
+void hudDrawTextRight(int right_x, int y, const char* text, uint32_t rgb, bool small_font) {
+    hudDrawText(right_x - hudMeasureText(text, small_font), y, text, rgb, small_font);
+}
+
+void hudDrawGraph(int x, int y, int w, int h, const float* samples, int count,
+                  float min_val, float max_val, uint32_t bg_rgb, uint32_t line_rgb) {
+    if (!g_hud_active || w <= 2 || h <= 4) return;
+    hudFillRect(x, y, w, h, bg_rgb, 255);
+    if (!samples || count <= 1 || max_val <= min_val) return;
+
+    const float span = max_val - min_val;
+    int prev_x = -1, prev_y = -1;
+    const int denom = (count > 1) ? (count - 1) : 1;
+    for (int i = 0; i < count; ++i) {
+        float v = samples[i];
+        if (v < min_val) v = min_val;
+        if (v > max_val) v = max_val;
+        const int px = x + (i * (w - 1)) / denom;
+        const int py = y + h - 2 - static_cast<int>(((v - min_val) / span) * static_cast<float>(h - 4));
+        if (prev_x >= 0)
+            hudDrawLine(prev_x, prev_y, px, py, line_rgb, 2);
+        prev_x = px;
+        prev_y = py;
+    }
+}
+
+// Forward declaration for API table.
+extern OunceOverlayApi g_api;
+
+// Collects indices of visible sidebar/tab entries sorted by (sort_order, reg_seq).
+int collectMenuSlots(int* out_slots, int max_slots) {
+    int count = 0;
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES) && count < max_slots; ++i) {
+        if (!g_entries[i].active) continue;
+        const uint32_t f = g_entries[i].desc.flags;
+        if ((f & OUNCE_ENTRY_HAS_MENU) && !(f & OUNCE_ENTRY_HIDDEN_IN_LIST))
+            out_slots[count++] = i;
+    }
+    for (int i = 1; i < count; ++i) {
+        const int key = out_slots[i];
+        int j = i - 1;
+        while (j >= 0) {
+            const auto& a = g_entries[out_slots[j]];
+            const auto& b = g_entries[key];
+            const bool swap = (a.desc.sort_order > b.desc.sort_order) ||
+                              (a.desc.sort_order == b.desc.sort_order && a.reg_seq > b.reg_seq);
+            if (!swap) break;
+            out_slots[j + 1] = out_slots[j];
+            --j;
+        }
+        out_slots[j + 1] = key;
+    }
+    return count;
+}
+
+void ensureValidSelection() {
+    int slots[OUNCE_OVERLAY_MAX_ENTRIES];
+    const int n = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
+    if (n == 0) {
+        g_selected_slot = -1;
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (slots[i] == g_selected_slot)
+            return;
+    }
+    g_selected_slot = slots[0];
+}
+
+// --- API Core ---
+
+int apiRegisterEntry(const OunceOverlayEntryDesc* desc) {
+    if (!desc || desc->struct_size < sizeof(OunceOverlayEntryDesc) ||
+        !desc->id || !desc->id[0] || !desc->title || !desc->title[0])
+        return -1;
+
+    // Reject duplicate IDs.
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i) {
+        if (g_entries[i].active && std::strcmp(g_entries[i].id, desc->id) == 0)
+            return -2;
+    }
+
+    int free_idx = -1;
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i) {
+        if (!g_entries[i].active) {
+            free_idx = i;
+            break;
+        }
+    }
+    if (free_idx < 0)
+        return -3;
+
+    EntrySlot& slot = g_entries[free_idx];
+    slot = EntrySlot{};
+    slot.active      = true;
+    slot.init_called = false;
+    slot.reg_seq     = ++g_reg_seq;
+    std::strncpy(slot.id, desc->id, sizeof(slot.id) - 1);
+    std::strncpy(slot.title, desc->title, sizeof(slot.title) - 1);
+    if (desc->version) std::strncpy(slot.version, desc->version, sizeof(slot.version) - 1);
+    if (desc->author)  std::strncpy(slot.author, desc->author, sizeof(slot.author) - 1);
+    slot.desc         = *desc;
+    slot.desc.id      = slot.id;
+    slot.desc.title   = slot.title;
+    slot.desc.version = slot.version[0] ? slot.version : nullptr;
+    slot.desc.author  = slot.author[0] ? slot.author : nullptr;
+
+    ensureValidSelection();
+
+    // If hostInit() has already run, fire on_init immediately; otherwise hostInit()
+    // will fire it once HostCallbacks (config/logging/symbol lookup) are wired up.
+    if (g_inited && slot.desc.on_init) {
+        slot.init_called = true;
+        slot.desc.on_init(&g_api, slot.desc.user_data);
+    }
+    return free_idx;
+}
+
+void apiUnregisterEntry(int handle) {
+    if (handle < 0 || handle >= static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES))
+        return;
+    EntrySlot& slot = g_entries[handle];
+    if (!slot.active)
+        return;
+    if (slot.desc.on_shutdown)
+        slot.desc.on_shutdown(&g_api, slot.desc.user_data);
+    slot = EntrySlot{};
+    ensureValidSelection();
+}
+
+uint32_t apiGetEntryCount() {
+    uint32_t n = 0;
+    for (const auto& s : g_entries)
+        if (s.active) ++n;
+    return n;
+}
+
+bool apiIsOverlayOpen() { return g_overlay_open; }
+
+void apiSetOverlayOpen(bool open) {
+    if (g_overlay_open == open)
+        return;
+    g_overlay_open = open;
+    for (auto& s : g_entries) {
+        if (!s.active) continue;
+        if (open && s.desc.on_overlay_open)
+            s.desc.on_overlay_open(&g_api, s.desc.user_data);
+        else if (!open && s.desc.on_overlay_close)
+            s.desc.on_overlay_close(&g_api, s.desc.user_data);
+    }
+}
+
+// --- API ImGui Table ---
+
+void uiText(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    va_end(ap);
+    ImGui::TextUnformatted(buf);
+}
+
+void uiTextColored(float r, float g, float b, float a, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    va_end(ap);
+    ImGui::TextColored(ImVec4(r, g, b, a), "%s", buf);
+}
+
+void uiTextDisabled(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    va_end(ap);
+    ImGui::TextDisabled("%s", buf);
+}
+
+void uiSeparator() { ImGui::Separator(); }
+void uiSpacing() { ImGui::Spacing(); }
+void uiSameLine(float ox, float sw) { ImGui::SameLine(ox, sw); }
+bool uiCheckbox(const char* label, bool* v) { return ImGui::Checkbox(label, v); }
+bool uiButton(const char* label, float w, float h) { return ImGui::Button(label, ImVec2(w, h)); }
+bool uiSmallButton(const char* label) { return ImGui::SmallButton(label); }
+bool uiSliderInt(const char* label, int* v, int mn, int mx) { return ImGui::SliderInt(label, v, mn, mx); }
+bool uiSliderFloat(const char* label, float* v, float mn, float mx, const char* fmt) {
+    return ImGui::SliderFloat(label, v, mn, mx, fmt ? fmt : "%.2f");
+}
+bool uiCombo(const char* label, int* cur, const char* const* items, int count) {
+    return ImGui::Combo(label, cur, items, count);
+}
+bool uiCollapsingHeader(const char* label, bool def_open) {
+    return ImGui::CollapsingHeader(label, def_open ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+}
+bool uiBeginTabBar(const char* id) { return ImGui::BeginTabBar(id); }
+void uiEndTabBar() { ImGui::EndTabBar(); }
+bool uiBeginTabItem(const char* label) { return ImGui::BeginTabItem(label); }
+void uiEndTabItem() { ImGui::EndTabItem(); }
+void uiPlotLines(const char* label, const float* vals, int count, float smin, float smax, float w, float h) {
+    ImGui::PlotLines(label, vals, count, 0, nullptr, smin, smax, ImVec2(w, h));
+}
+void uiProgressBar(float frac, float w, float h, const char* ov) {
+    ImGui::ProgressBar(frac, ImVec2(w, h), ov);
+}
+bool uiBeginWindow(const char* title, bool* p_open) {
+    return ImGui::Begin(title, p_open, ImGuiWindowFlags_NoCollapse);
+}
+void uiEndWindow() { ImGui::End(); }
+void* uiRawImGuiContext() { return ImGui::GetCurrentContext(); }
+
+// --- API Sys / Hook / Cfg Tables ---
+
+void sysGetFrameInfo(OunceFrameInfo* out) {
+    if (out) *out = g_frame_info;
+}
+void sysGetTelemetry(OunceTelemetry* out) {
+    if (out) *out = g_telemetry;
+}
+int sysCopyFrametimeHistory(float* out_ms, int max_count) {
+    if (!out_ms || max_count <= 0 || g_ft_count <= 0)
+        return 0;
+    const int n = g_ft_count < max_count ? g_ft_count : max_count;
+    const int start = (g_ft_head - n + kHistSize) % kHistSize;
+    for (int i = 0; i < n; ++i)
+        out_ms[i] = g_ft_hist[(start + i) % kHistSize];
+    return n;
+}
+uint64_t sysGetButtons() { return g_buttons; }
+uint64_t sysGetButtonsPressed() { return g_buttons_pressed; }
+
+void sysLog(const char* tag, const char* fmt, ...) {
+    char body[128];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(body, sizeof(body), fmt ? fmt : "", ap);
+    va_end(ap);
+    char line[kLogLineMax];
+    if (tag && tag[0])
+        std::snprintf(line, sizeof(line), "[%s] %s", tag, body);
+    else
+        std::snprintf(line, sizeof(line), "%s", body);
+    pushLogLine(line);
+    if (g_cbs.log_line)
+        g_cbs.log_line(line);
+}
+
+uint32_t sysGetLogCount() { return g_log_count; }
+
+bool sysGetLogLine(uint32_t index, char* out_buf, size_t out_size) {
+    if (!out_buf || out_size == 0 || index >= g_log_count)
+        return false;
+    const uint32_t oldest = (g_log_head + kLogCapacity - g_log_count) % kLogCapacity;
+    const uint32_t slot = (oldest + index) % kLogCapacity;
+    copyBounded(out_buf, out_size, g_log_ring[slot]);
+    return true;
+}
+
+void sysClearLogs() {
+    g_log_head = 0;
+    g_log_count = 0;
+}
+
+uint32_t sysGetModuleCount() {
+    return g_cbs.get_module_count ? g_cbs.get_module_count() : 0u;
+}
+bool sysGetModuleInfo(uint32_t idx, uintptr_t* out_base, uint32_t* out_nsyms, bool* out_has_hash) {
+    return g_cbs.get_module_info ? g_cbs.get_module_info(idx, out_base, out_nsyms, out_has_hash) : false;
+}
+
+uintptr_t hookResolveSymbol(const char* name) {
+    return (g_cbs.resolve_symbol && name) ? g_cbs.resolve_symbol(name) : 0;
+}
+uint32_t hookWriteCode(uintptr_t addr, const void* data, size_t size) {
+    return (g_cbs.write_code && data && size) ? g_cbs.write_code(addr, data, size) : 1u;
+}
+
+bool cfgGetInt(const char* mod_id, const char* key, int32_t def, int32_t* out) {
+    if (out) *out = def;
+    if (!mod_id || !key) return false;
+    if (CfgSlot* s = findCfgSlot(mod_id, key)) {
+        if (out) *out = s->val;
+        return true;
+    }
+    int32_t persisted = def;
+    if (g_cbs.cfg_get_int && g_cbs.cfg_get_int(mod_id, key, def, &persisted)) {
+        storeCfgSlot(mod_id, key, persisted);
+        if (out) *out = persisted;
+        return true;
+    }
+    return false;
+}
+
+bool cfgSetInt(const char* mod_id, const char* key, int32_t val) {
+    if (!mod_id || !key) return false;
+    storeCfgSlot(mod_id, key, val);
+    if (g_cbs.cfg_set_int)
+        g_cbs.cfg_set_int(mod_id, key, val);
+    return true;
+}
+
+bool cfgGetBool(const char* mod_id, const char* key, bool def, bool* out) {
+    if (out) *out = def;
+    int32_t v = def ? 1 : 0;
+    if (!cfgGetInt(mod_id, key, v, &v))
+        return false;
+    if (out) *out = (v != 0);
+    return true;
+}
+
+bool cfgSetBool(const char* mod_id, const char* key, bool val) {
+    return cfgSetInt(mod_id, key, val ? 1 : 0);
+}
+
+bool cfgGetFloat(const char* mod_id, const char* key, float def, float* out) {
+    if (out) *out = def;
+    int32_t def_bits = 0;
+    std::memcpy(&def_bits, &def, sizeof(def_bits));
+    int32_t bits = def_bits;
+    if (!cfgGetInt(mod_id, key, def_bits, &bits))
+        return false;
+    float v = def;
+    std::memcpy(&v, &bits, sizeof(v));
+    if (out) *out = v;
+    return true;
+}
+
+bool cfgSetFloat(const char* mod_id, const char* key, float val) {
+    int32_t bits = 0;
+    std::memcpy(&bits, &val, sizeof(bits));
+    return cfgSetInt(mod_id, key, bits);
+}
+
+OunceOverlayApi g_api = {
+    OUNCE_OVERLAY_ABI_VERSION,
+    sizeof(OunceOverlayApi),
+    apiRegisterEntry,
+    apiUnregisterEntry,
+    apiGetEntryCount,
+    apiIsOverlayOpen,
+    apiSetOverlayOpen,
+    {
+        uiText,
+        uiTextColored,
+        uiTextDisabled,
+        uiSeparator,
+        uiSpacing,
+        uiSameLine,
+        uiCheckbox,
+        uiButton,
+        uiSmallButton,
+        uiSliderInt,
+        uiSliderFloat,
+        uiCombo,
+        uiCollapsingHeader,
+        uiBeginTabBar,
+        uiEndTabBar,
+        uiBeginTabItem,
+        uiEndTabItem,
+        uiPlotLines,
+        uiProgressBar,
+        uiBeginWindow,
+        uiEndWindow,
+        uiRawImGuiContext,
+    },
+    {
+        hudBeginPanel,
+        hudFillRect,
+        hudDrawLine,
+        hudDrawText,
+        hudDrawTextRight,
+        hudMeasureText,
+        hudDrawGraph,
+    },
+    {
+        sysGetFrameInfo,
+        sysGetTelemetry,
+        sysCopyFrametimeHistory,
+        sysGetButtons,
+        sysGetButtonsPressed,
+        sysLog,
+        sysGetLogCount,
+        sysGetLogLine,
+        sysClearLogs,
+        sysGetModuleCount,
+        sysGetModuleInfo,
+    },
+    {
+        hookResolveSymbol,
+        hookWriteCode,
+    },
+    {
+        cfgGetInt,
+        cfgSetInt,
+        cfgGetBool,
+        cfgSetBool,
+        cfgGetFloat,
+        cfgSetFloat,
+    },
+};
+
+// --- Fast CPU Software Rasterizer for Dear ImGui ImDrawData ---
+
+inline float edgeFn(float ax, float ay, float bx, float by, float cx, float cy) {
+    return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
+}
+
+void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
+    for (int i = 0; i < w * h; ++i) {
+        rgb[i * 3 + 0] = 14;
+        rgb[i * 3 + 1] = 16;
+        rgb[i * 3 + 2] = 20;
+    }
+    if (!dd) return;
+
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+        const ImDrawList* cmd_list = dd->CmdLists[n];
+        const ImDrawVert* vtx_buf  = cmd_list->VtxBuffer.Data;
+        const ImDrawIdx*  idx_buf  = cmd_list->IdxBuffer.Data;
+
+        for (int ci = 0; ci < cmd_list->CmdBuffer.Size; ++ci) {
+            const ImDrawCmd& pcmd = cmd_list->CmdBuffer[ci];
+            if (pcmd.UserCallback) continue;
+
+            const int clip_x0 = std::max(0, static_cast<int>(pcmd.ClipRect.x));
+            const int clip_y0 = std::max(0, static_cast<int>(pcmd.ClipRect.y));
+            const int clip_x1 = std::min(w, static_cast<int>(std::ceil(pcmd.ClipRect.z)));
+            const int clip_y1 = std::min(h, static_cast<int>(std::ceil(pcmd.ClipRect.w)));
+            if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) continue;
+
+            for (unsigned int ei = 0; ei + 2 < pcmd.ElemCount; ei += 3) {
+                const ImDrawVert& v0 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 0] + pcmd.VtxOffset];
+                const ImDrawVert& v1 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 1] + pcmd.VtxOffset];
+                const ImDrawVert& v2 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 2] + pcmd.VtxOffset];
+
+                float area = edgeFn(v0.pos.x, v0.pos.y, v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y);
+                if (area == 0.0f) continue;
+
+                const ImDrawVert* p0 = &v0;
+                const ImDrawVert* p1 = &v1;
+                const ImDrawVert* p2 = &v2;
+                if (area < 0.0f) {
+                    p1 = &v2;
+                    p2 = &v1;
+                    area = -area;
+                }
+                const float inv_area = 1.0f / area;
+
+                const int min_x = std::max(clip_x0, static_cast<int>(std::floor(std::min({p0->pos.x, p1->pos.x, p2->pos.x}))));
+                const int min_y = std::max(clip_y0, static_cast<int>(std::floor(std::min({p0->pos.y, p1->pos.y, p2->pos.y}))));
+                const int max_x = std::min(clip_x1 - 1, static_cast<int>(std::ceil(std::max({p0->pos.x, p1->pos.x, p2->pos.x}))));
+                const int max_y = std::min(clip_y1 - 1, static_cast<int>(std::ceil(std::max({p0->pos.y, p1->pos.y, p2->pos.y}))));
+                if (min_x > max_x || min_y > max_y) continue;
+
+                const uint32_t c0 = p0->col;
+                const uint8_t r0 = static_cast<uint8_t>((c0 >> 0) & 0xFF);
+                const uint8_t g0 = static_cast<uint8_t>((c0 >> 8) & 0xFF);
+                const uint8_t b0 = static_cast<uint8_t>((c0 >> 16) & 0xFF);
+                const uint8_t a0 = static_cast<uint8_t>((c0 >> 24) & 0xFF);
+                if (a0 == 0 && ((p1->col >> 24) & 0xFF) == 0 && ((p2->col >> 24) & 0xFF) == 0)
+                    continue;
+
+                const bool same_uv = (p0->uv.x == p1->uv.x && p0->uv.x == p2->uv.x &&
+                                      p0->uv.y == p1->uv.y && p0->uv.y == p2->uv.y);
+                uint32_t const_tex_a = 255u;
+                if (same_uv && g_font_alpha && g_font_w > 0 && g_font_h > 0) {
+                    int tx = std::clamp(static_cast<int>(p0->uv.x * static_cast<float>(g_font_w)), 0, g_font_w - 1);
+                    int ty = std::clamp(static_cast<int>(p0->uv.y * static_cast<float>(g_font_h)), 0, g_font_h - 1);
+                    const_tex_a = g_font_alpha[ty * g_font_w + tx];
+                    if (const_tex_a == 0) continue;
+                }
+
+                for (int y = min_y; y <= max_y; ++y) {
+                    const float py = static_cast<float>(y) + 0.5f;
+                    for (int x = min_x; x <= max_x; ++x) {
+                        const float px = static_cast<float>(x) + 0.5f;
+                        const float w0 = edgeFn(p1->pos.x, p1->pos.y, p2->pos.x, p2->pos.y, px, py);
+                        const float w1 = edgeFn(p2->pos.x, p2->pos.y, p0->pos.x, p0->pos.y, px, py);
+                        const float w2 = edgeFn(p0->pos.x, p0->pos.y, p1->pos.x, p1->pos.y, px, py);
+                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f)
+                            continue;
+
+                        uint32_t alpha = a0;
+                        if (same_uv) {
+                            alpha = (alpha * const_tex_a + 127u) / 255u;
+                        } else if (g_font_alpha && g_font_w > 0 && g_font_h > 0) {
+                            const float l0 = w0 * inv_area;
+                            const float l1 = w1 * inv_area;
+                            const float l2 = w2 * inv_area;
+                            const float u = l0 * p0->uv.x + l1 * p1->uv.x + l2 * p2->uv.x;
+                            const float v = l0 * p0->uv.y + l1 * p1->uv.y + l2 * p2->uv.y;
+                            const int tx = std::clamp(static_cast<int>(u * static_cast<float>(g_font_w)), 0, g_font_w - 1);
+                            const int ty = std::clamp(static_cast<int>(v * static_cast<float>(g_font_h)), 0, g_font_h - 1);
+                            alpha = (alpha * g_font_alpha[ty * g_font_w + tx] + 127u) / 255u;
+                        }
+                        if (alpha == 0) continue;
+
+                        uint8_t* dst = rgb + (y * w + x) * 3;
+                        if (alpha == 255) {
+                            dst[0] = r0;
+                            dst[1] = g0;
+                            dst[2] = b0;
+                        } else {
+                            const uint32_t ia = 255u - alpha;
+                            dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
+                            dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
+                            dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void applyCompactCetTheme() {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding    = 6.0f;
+    st.ChildRounding     = 4.0f;
+    st.FrameRounding     = 4.0f;
+    st.GrabRounding      = 4.0f;
+    st.WindowPadding     = ImVec2(10.0f, 10.0f);
+    st.FramePadding      = ImVec2(8.0f, 5.0f);
+    st.ItemSpacing       = ImVec2(8.0f, 7.0f);
+    st.WindowBorderSize  = 1.0f;
+    st.ChildBorderSize   = 1.0f;
+
+    ImVec4* c = st.Colors;
+    c[ImGuiCol_WindowBg]         = ImVec4(0.06f, 0.07f, 0.09f, 0.96f);
+    c[ImGuiCol_ChildBg]          = ImVec4(0.08f, 0.09f, 0.12f, 0.95f);
+    c[ImGuiCol_Border]           = ImVec4(0.22f, 0.26f, 0.34f, 0.90f);
+    c[ImGuiCol_TitleBg]          = ImVec4(0.09f, 0.12f, 0.18f, 1.00f);
+    c[ImGuiCol_TitleBgActive]    = ImVec4(0.11f, 0.20f, 0.34f, 1.00f);
+    c[ImGuiCol_FrameBg]          = ImVec4(0.13f, 0.16f, 0.22f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.19f, 0.26f, 0.38f, 1.00f);
+    c[ImGuiCol_FrameBgActive]    = ImVec4(0.24f, 0.35f, 0.52f, 1.00f);
+    c[ImGuiCol_CheckMark]        = ImVec4(0.22f, 0.80f, 0.48f, 1.00f);
+    c[ImGuiCol_Button]           = ImVec4(0.16f, 0.23f, 0.35f, 1.00f);
+    c[ImGuiCol_ButtonHovered]    = ImVec4(0.22f, 0.34f, 0.52f, 1.00f);
+    c[ImGuiCol_ButtonActive]     = ImVec4(0.28f, 0.44f, 0.66f, 1.00f);
+    c[ImGuiCol_Header]           = ImVec4(0.18f, 0.30f, 0.48f, 0.90f);
+    c[ImGuiCol_HeaderHovered]    = ImVec4(0.23f, 0.38f, 0.60f, 1.00f);
+    c[ImGuiCol_HeaderActive]     = ImVec4(0.28f, 0.46f, 0.72f, 1.00f);
+    c[ImGuiCol_NavCursor]        = ImVec4(0.22f, 0.80f, 0.48f, 1.00f);
+}
+
+} // namespace
+
+bool hostInit(const HostCallbacks& cbs) {
+    if (g_inited) return true;
+    g_cbs = cbs;
+    arenaReset();
+    g_overlay_open = false;
+    g_combo_latched = false;
+    g_buttons = g_prev_buttons = g_buttons_pressed = 0;
+
+    ImGui::SetAllocatorFunctions(arenaAlloc, arenaFree, nullptr);
+    ImGui::CreateContext();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(kHubW), static_cast<float>(kHubH));
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.FontGlobalScale = 1.0f;
+
+    applyCompactCetTheme();
+
+    // Load native crisp 20px Karla-Regular TrueType font (no upscaling blur!).
+    ImFontConfig fcfg{};
+    fcfg.FontDataOwnedByAtlas = false;
+    fcfg.OversampleH = 2;
+    fcfg.OversampleV = 2;
+    if (!io.Fonts->AddFontFromMemoryTTF(const_cast<uint8_t*>(kKarlaRegularTtf),
+                                        static_cast<int>(sizeof(kKarlaRegularTtf)),
+                                        20.0f, &fcfg)) {
+        io.Fonts->AddFontDefault();
+    }
+    io.Fonts->GetTexDataAsAlpha8(&g_font_alpha, &g_font_w, &g_font_h);
+    io.Fonts->SetTexID(static_cast<ImTextureID>(1));
+
+    g_inited = true;
+
+    // Fire deferred on_init() for any sibling subsdk modules registered prior to hostInit().
+    ensureValidSelection();
+    for (auto& s : g_entries) {
+        if (s.active && !s.init_called && s.desc.on_init) {
+            s.init_called = true;
+            s.desc.on_init(&g_api, s.desc.user_data);
+        }
+    }
+    return true;
+}
+
+void hostShutdown() {
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i)
+        apiUnregisterEntry(i);
+    for (auto& s : g_entries) s = EntrySlot{};
+    for (auto& c : g_cfg_slots) c = CfgSlot{};
+    g_reg_seq = 0;
+    g_selected_slot = -1;
+    g_log_head = 0;
+    g_log_count = 0;
+    g_ft_head = 0;
+    g_ft_count = 0;
+    if (g_inited && ImGui::GetCurrentContext())
+        ImGui::DestroyContext();
+    g_font_alpha = nullptr;
+    g_font_w = g_font_h = 0;
+    g_inited = false;
+    g_overlay_open = false;
+}
+
+void hostRecordFrametimeUs(uint32_t dt_us,
+                           float* out_fps,
+                           float* out_avg_ms,
+                           float* out_low1_fps,
+                           float* out_min_ms,
+                           float* out_max_ms) {
+    if (dt_us > 0) {
+        g_ft_hist[g_ft_head] = static_cast<float>(dt_us) * 0.001f;
+        g_ft_head = (g_ft_head + 1) % kHistSize;
+        if (g_ft_count < kHistSize) ++g_ft_count;
+    }
+
+    if (g_ft_count <= 0) {
+        if (out_fps)      *out_fps      = 0.0f;
+        if (out_avg_ms)   *out_avg_ms   = 0.0f;
+        if (out_low1_fps) *out_low1_fps = 0.0f;
+        if (out_min_ms)   *out_min_ms   = 0.0f;
+        if (out_max_ms)   *out_max_ms   = 0.0f;
+        return;
+    }
+
+    float sum = 0.0f;
+    float mn = 1e9f, mx = 0.0f;
+    float sorted[kHistSize];
+    for (int i = 0; i < g_ft_count; ++i) {
+        const float v = g_ft_hist[i];
+        sorted[i] = v;
+        sum += v;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    for (int i = 1; i < g_ft_count; ++i) {
+        const float key = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j] > key) {
+            sorted[j + 1] = sorted[j];
+            --j;
+        }
+        sorted[j + 1] = key;
+    }
+    const float avg = sum / static_cast<float>(g_ft_count);
+    int p99_idx = (g_ft_count * 99) / 100;
+    if (p99_idx >= g_ft_count) p99_idx = g_ft_count - 1;
+    const float p99_ms = sorted[p99_idx];
+
+    if (out_avg_ms)   *out_avg_ms   = avg;
+    if (out_fps)      *out_fps      = avg > 0.01f ? (1000.0f / avg) : 0.0f;
+    if (out_low1_fps) *out_low1_fps = p99_ms > 0.01f ? (1000.0f / p99_ms) : 0.0f;
+    if (out_min_ms)   *out_min_ms   = mn;
+    if (out_max_ms)   *out_max_ms   = mx;
+}
+
+void hostBeginFrame(const OunceFrameInfo& frame_info,
+                    const OunceTelemetry& telemetry,
+                    uint64_t buttons,
+                    float dt_sec) {
+    g_frame_info = frame_info;
+    g_telemetry  = telemetry;
+    g_last_dt    = (dt_sec > 0.001f && dt_sec < 0.25f) ? dt_sec : (1.0f / 60.0f);
+
+    g_buttons_pressed = buttons & ~g_prev_buttons;
+    g_prev_buttons    = buttons;
+    g_buttons         = buttons;
+
+    // Rising-edge + & - toggle.
+    const bool combo = (buttons & (OUNCE_BTN_PLUS | OUNCE_BTN_MINUS)) == (OUNCE_BTN_PLUS | OUNCE_BTN_MINUS);
+    if (combo && !g_combo_latched) {
+        g_combo_latched = true;
+        apiSetOverlayOpen(!g_overlay_open);
+    } else if (!combo) {
+        g_combo_latched = false;
+    }
+
+    if (g_overlay_open) {
+        if (g_buttons_pressed & OUNCE_BTN_B) {
+            apiSetOverlayOpen(false);
+        } else if (g_buttons_pressed & (OUNCE_BTN_ZL | OUNCE_BTN_ZR)) {
+            int slots[OUNCE_OVERLAY_MAX_ENTRIES];
+            const int n = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
+            if (n > 1) {
+                int cur_pos = 0;
+                for (int i = 0; i < n; ++i)
+                    if (slots[i] == g_selected_slot) cur_pos = i;
+                const int dir = (g_buttons_pressed & OUNCE_BTN_ZR) ? +1 : -1;
+                g_selected_slot = slots[(cur_pos + n + dir) % n];
+            }
+        }
+    }
+
+    for (auto& s : g_entries) {
+        if (s.active && s.desc.on_update)
+            s.desc.on_update(&g_api, g_last_dt, s.desc.user_data);
+    }
+}
+
+bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner) {
+    if (!out_rgb) return false;
+    g_hud_rgb    = out_rgb;
+    g_hud_active = false;
+    g_hud_w      = 0;
+    g_hud_h      = 0;
+    g_hud_corner = OUNCE_HUD_TOP_LEFT;
+
+    // Invoke HUD-capable entries in deterministic (sort_order, reg_seq) order.
+    int order[OUNCE_OVERLAY_MAX_ENTRIES];
+    int count = 0;
+    for (int i = 0; i < static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES); ++i) {
+        if (g_entries[i].active &&
+            (g_entries[i].desc.flags & OUNCE_ENTRY_HAS_HUD) &&
+            g_entries[i].desc.on_draw_hud) {
+            order[count++] = i;
+        }
+    }
+    for (int i = 1; i < count; ++i) {
+        const int key = order[i];
+        int j = i - 1;
+        while (j >= 0) {
+            const auto& a = g_entries[order[j]];
+            const auto& b = g_entries[key];
+            const bool swap = (a.desc.sort_order > b.desc.sort_order) ||
+                              (a.desc.sort_order == b.desc.sort_order && a.reg_seq > b.reg_seq);
+            if (!swap) break;
+            order[j + 1] = order[j];
+            --j;
+        }
+        order[j + 1] = key;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        auto& s = g_entries[order[i]];
+        s.desc.on_draw_hud(&g_api, s.desc.user_data);
+    }
+
+    const bool drew = g_hud_active && g_hud_w > 0 && g_hud_h > 0;
+    if (drew) {
+        if (out_w)      *out_w      = g_hud_w;
+        if (out_h)      *out_h      = g_hud_h;
+        if (out_corner) *out_corner = g_hud_corner;
+    }
+    g_hud_rgb    = nullptr;
+    g_hud_active = false;
+    return drew;
+}
+
+bool hostIsOverlayOpen() { return g_overlay_open; }
+void hostSetOverlayOpen(bool open) { apiSetOverlayOpen(open); }
+
+bool hostRenderHub(uint8_t* out_rgb) {
+    if (!g_inited || !g_overlay_open || !out_rgb)
+        return false;
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(kHubW), static_cast<float>(kHubH));
+    io.DeltaTime   = g_last_dt;
+
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (g_buttons & OUNCE_BTN_UP)    != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (g_buttons & OUNCE_BTN_DOWN)  != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (g_buttons & OUNCE_BTN_LEFT)  != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (g_buttons & OUNCE_BTN_RIGHT) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (g_buttons & OUNCE_BTN_A)     != 0);
+
+    ImGui::NewFrame();
+
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(kHubW), static_cast<float>(kHubH)), ImGuiCond_Always);
+
+    char title_bar[96];
+    std::snprintf(title_bar, sizeof(title_bar),
+                  "libinject   |   %016llX   |   %.0f FPS###LibInjectHub",
+                  static_cast<unsigned long long>(g_frame_info.program_id),
+                  g_frame_info.fps_avg);
+
+    const ImGuiWindowFlags root_flags =
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar;
+
+    ImGui::Begin(title_bar, nullptr, root_flags);
+
+    int slots[OUNCE_OVERLAY_MAX_ENTRIES];
+    const int n_menu = collectMenuSlots(slots, static_cast<int>(OUNCE_OVERLAY_MAX_ENTRIES));
+    ensureValidSelection();
+
+    const float footer_h = 30.0f;
+    const float body_h   = ImGui::GetContentRegionAvail().y - footer_h;
+
+    // Left Pane: Compact Module / Tab List (CET-style multi-module hub)
+    ImGui::BeginChild("##EntriesSidebar", ImVec2(178.0f, body_h), ImGuiChildFlags_Borders);
+    ImGui::TextDisabled("MODULES (%d)", n_menu);
+    ImGui::Separator();
+    for (int i = 0; i < n_menu; ++i) {
+        const EntrySlot& s = g_entries[slots[i]];
+        const bool is_sel = (slots[i] == g_selected_slot);
+        if (ImGui::Selectable(s.title, is_sel))
+            g_selected_slot = slots[i];
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+
+    // Right Pane: Active Module Tab Body
+    ImGui::BeginChild("##EntryBody", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders);
+    if (g_selected_slot >= 0 && g_entries[g_selected_slot].active) {
+        const EntrySlot& active = g_entries[g_selected_slot];
+        ImGui::TextColored(ImVec4(0.28f, 0.85f, 0.56f, 1.0f), "%s", active.title);
+        if (active.desc.version) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("v%s", active.desc.version);
+        }
+        if (active.desc.author) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("by %s", active.desc.author);
+        }
+        ImGui::Separator();
+        if (active.desc.on_draw_entry)
+            active.desc.on_draw_entry(&g_api, active.desc.user_data);
+        else
+            ImGui::TextDisabled("No menu UI registered for this module.");
+    } else {
+        ImGui::TextDisabled("No overlay modules registered.");
+    }
+    ImGui::EndChild();
+
+    // Footer hint bar
+    ImGui::Separator();
+    ImGui::TextDisabled("ZL/ZR: Switch Tab   D-Pad: Move   A: Toggle   B or +&-: Close");
+
+    ImGui::End();
+
+    // Optional detached windows when the overlay is open.
+    for (auto& s : g_entries) {
+        if (s.active && (s.desc.flags & OUNCE_ENTRY_DETACHED_WINDOW) && s.desc.on_draw_window)
+            s.desc.on_draw_window(&g_api, s.desc.user_data);
+    }
+
+    ImGui::Render();
+    rasterizeDrawData(ImGui::GetDrawData(), out_rgb, kHubW, kHubH);
+    return true;
+}
+
+const OunceOverlayApi* hostGetApi() {
+    return &g_api;
+}
+
+} // namespace ounce_overlay
+
+extern "C" __attribute__((visibility("default")))
+const OunceOverlayApi* ounceOverlayGetApi(uint32_t abi_version) {
+    if (abi_version != OUNCE_OVERLAY_ABI_VERSION)
+        return nullptr;
+    return ounce_overlay::hostGetApi();
+}
+
+extern "C" __attribute__((visibility("default")))
+const OunceOverlayApi* libinjectGetApi(uint32_t abi_version) {
+    return ounceOverlayGetApi(abi_version);
+}

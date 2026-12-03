@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+// libinject (OunceOverlay) Host Runtime:
+//   - Module/tab registry (lazy-safe for sibling subsdks)
+//   - ABI-safe Dear ImGui widget table + compact 2-pane CET-style Base Hub
+//   - Always-on HUD canvas rasterizer (api->hud) usable by any module
+//   - Built-in in-game log ring buffer (Console) & standalone KV config store
+#pragma once
+
+#include "../../../include/libinject.h"
+#include <cstdint>
+
+namespace ounce_overlay {
+
+constexpr int kHubW    = 620;
+constexpr int kHubH    = 440;
+constexpr int kHudMaxW = 360;
+constexpr int kHudMaxH = 340;
+
+/// Platform callbacks supplied by subsdk9 (or test mocks on Linux host).
+struct HostCallbacks {
+    uintptr_t (*resolve_symbol)(const char* name) = nullptr;
+    uint32_t  (*write_code)(uintptr_t addr, const void* data, size_t size) = nullptr;
+    void      (*log_line)(const char* line) = nullptr;
+    uint32_t  (*get_module_count)() = nullptr;
+    bool      (*get_module_info)(uint32_t idx, uintptr_t* out_base, uint32_t* out_nsyms, bool* out_has_hash) = nullptr;
+    bool      (*cfg_get_int)(const char* mod_id, const char* key, int32_t def, int32_t* out) = nullptr;
+    bool      (*cfg_set_int)(const char* mod_id, const char* key, int32_t val) = nullptr;
+};
+
+/// Initializes the libinject host, Dear ImGui 1.91.8 context + Karla font atlas.
+/// Preserves any modules already registered via libinjectGetApi() prior to hostInit()
+/// and fires their on_init() callbacks once platform callbacks are bound.
+bool hostInit(const HostCallbacks& cbs);
+
+/// Resets registry, config cache, log buffer & ImGui state (for host unit tests).
+void hostShutdown();
+
+/// Pushes a raw frame delta (in microseconds) into the shared 120-sample ring buffer
+/// and computes FPS / avg / 1% low / min / max metrics.
+void hostRecordFrametimeUs(uint32_t dt_us,
+                           float* out_fps,
+                           float* out_avg_ms,
+                           float* out_low1_fps,
+                           float* out_min_ms,
+                           float* out_max_ms);
+
+/// Updates per-frame state (frame stats, telemetry, controller buttons, dt) and
+/// runs entry on_update() callbacks + (+ & -) overlay toggle handling.
+void hostBeginFrame(const OunceFrameInfo& frame_info,
+                    const OunceTelemetry& telemetry,
+                    uint64_t buttons,
+                    float dt_sec);
+
+/// Runs all registered entries' on_draw_hud() callbacks (even when Base Hub is closed).
+/// If any module draws a HUD panel via api->hud.begin_panel(), populates out_rgb
+/// (width * height * 3 bytes, tightly packed RGB888) and returns true.
+bool hostRenderHud(uint8_t* out_rgb, int* out_w, int* out_h, int* out_corner);
+
+/// Returns true while the Base Hub is open (used by nn::hid input blocker).
+bool hostIsOverlayOpen();
+
+/// Sets overlay open/closed state, firing on_overlay_open/close on all entries.
+void hostSetOverlayOpen(bool open);
+
+/// Renders the compact 2-pane CET-style Base Hub into out_rgb (kHubW * kHubH * 3).
+/// Returns true if pixels were rendered (false if overlay closed).
+bool hostRenderHub(uint8_t* out_rgb);
+
+/// Returns the singleton OunceOverlayApi* (same pointer returned by libinjectGetApi()).
+const OunceOverlayApi* hostGetApi();
+
+} // namespace ounce_overlay

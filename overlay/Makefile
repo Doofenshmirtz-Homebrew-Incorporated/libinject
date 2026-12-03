@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT
+DEVKITPRO       ?= /opt/devkitpro
+LIBOUNCE        ?= $(DEVKITPRO)/libounce
+KAIHEN_DIR      ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+DRAKO3D_DIR     ?= ../third_party/drako3d
+IMGUI_DIR       ?= ../third_party/imgui
+CORE_LIB        ?= ../core/build/libmangohud_core.a
+
+include $(LIBOUNCE)/switch2_cpu.mk
+
+PREFIX          := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
+CXX             := $(PREFIX)g++
+ELF2NSO         := $(DEVKITPRO)/tools/bin/elf2nso
+ELF2NRO         := $(DEVKITPRO)/tools/bin/elf2nro
+NACPTOOL        := $(DEVKITPRO)/tools/bin/nacptool
+OUT             := build
+
+ARCH            := $(SWITCH2_CPU) -mtp=soft -fPIE
+CXXFLAGS        := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
+                   -Wno-missing-field-initializers -fno-exceptions -fno-rtti \
+                   -ffunction-sections -fdata-sections \
+                   -D__SWITCH__ -D__SWITCH2__ \
+                   -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS \
+                   -I$(KAIHEN_DIR)/include -I$(LIBOUNCE)/include \
+                   -I$(DRAKO3D_DIR)/include -I$(IMGUI_DIR) \
+                   -I../common -I../core/include -Isource
+
+.PHONY: all plugin overlay clean
+
+all: plugin overlay
+
+plugin: $(OUT)/mangohud.nso
+overlay: $(OUT)/mangohud-overlay.nro
+
+$(OUT):
+	mkdir -p $@
+
+$(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
+	sed 's|%:getenv(DEVKITPRO /lib\(nx\|ounce\)/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
+
+$(OUT)/%.o: source/%.cpp | $(OUT)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/%.o: source/%.S shaders/imgui_vsh.dksh shaders/imgui_fsh.dksh ../hook/deploy/subsdk9 | $(OUT)
+	$(PREFIX)gcc $(ARCH) -c $< -o $@
+
+# 1. Resident kaiHEN plugin (/kaihen/plugins/mangohud.nso)
+$(OUT)/mangohud.elf: $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o $(OUT)/switch.specs
+	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
+	    $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o \
+	    -L$(KAIHEN_DIR)/build -lkaihen_plugin \
+	    -L$(LIBOUNCE)/lib -lounce_core -o $@
+
+$(OUT)/mangohud.nso: $(OUT)/mangohud.elf
+	$(ELF2NSO) $< $@
+
+# 2. Switch 2 drako3d Dear ImGui overlay / test NRO
+$(OUT)/mangohud-overlay.elf: $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/telemetry.o $(OUT)/embedded_assets.o $(CORE_LIB) $(OUT)/switch.specs
+	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
+	    $(OUT)/overlay_main.o $(OUT)/drako_imgui.o $(OUT)/game_picker.o $(OUT)/telemetry.o $(OUT)/embedded_assets.o $(CORE_LIB) \
+	    -L$(DRAKO3D_DIR)/lib -ldrako3d \
+	    -L$(LIBOUNCE)/lib -lounce -lm -o $@
+
+$(OUT)/mangohud-overlay.nacp: | $(OUT)
+	$(NACPTOOL) --create "MangoHud Ounce" "mangohud-ounce" "0.1.0" $@
+
+$(OUT)/mangohud-overlay.nro: $(OUT)/mangohud-overlay.elf $(OUT)/mangohud-overlay.nacp
+	$(ELF2NRO) $< $@ --nacp=$(OUT)/mangohud-overlay.nacp
+
+clean:
+	rm -rf $(OUT)

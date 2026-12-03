@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: MIT
+// Resident kaiHEN plugin (/kaihen/plugins/mangohud.nso).
+// Receives MangoHudFrameSample messages from the exlaunch-ounce subsdk9 hook,
+// polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
+// (Settings -> Plugins -> MangoHud) persisted to sdmc:/kaihen/mangohud-plugin.cfg.
+#include "../../common/mangohud_ipc.h"
+#include "../../core/include/mangohud_stats.hpp"
+#include "telemetry.hpp"
+#include "vi_overlay.hpp"
+
+#include <kaihen/plugin.h>
+#include <kaihen/plugin_settings.h>
+#include <switch.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+extern "C" {
+u32 __nx_applet_type = AppletType_None;
+size_t __nx_heap_size = 0x200000;
+void __appInit(void) {}
+void __appExit(void) {}
+}
+
+namespace {
+
+constexpr const char* kConfigPath = "/kaihen/mangohud-plugin.cfg";
+
+enum SettingIndex {
+    Set_Enabled   = 0,
+    Set_Telemetry = 1,
+    Set_Logging   = 2,
+    Set_ViOverlay = 3,
+    Set_Count     = 4,
+};
+
+struct PluginContext {
+    Mutex lock;
+    FsFileSystem sd{};
+    bool sd_ok = false;
+    bool hid_ok = false;
+
+    mangohud::FrametimeTracker tracker;
+    MangoHudFrameSample latest_frame{};
+    MangoHudTelemetry   latest_telemetry{};
+    uint64_t            frame_seq = 0;
+
+    KaihenPluginSetting settings[Set_Count] = {
+        { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "telemetry",  "Hardware Telemetry",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "logging",    "Write Plugin Log",          KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+    };
+    KaihenPluginSettingsTable settings_table{};
+};
+
+void logPlugin(PluginContext* ctx, const char* msg) {
+    if (!ctx || !ctx->sd_ok || !ctx->settings[Set_Logging].value) return;
+    char dir1[FS_MAX_PATH] = "/kaihen";
+    char dir2[FS_MAX_PATH] = "/kaihen/logs";
+    fsFsCreateDirectory(&ctx->sd, dir1);
+    fsFsCreateDirectory(&ctx->sd, dir2);
+    char path[FS_MAX_PATH] = "/kaihen/logs/mangohud-plugin.log";
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write | FsOpenMode_Append, &f))) {
+        fsFsCreateFile(&ctx->sd, path, 0, 0);
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write | FsOpenMode_Append, &f)))
+            return;
+    }
+    s64 sz = 0;
+    fsFileGetSize(&f, &sz);
+    const size_t len = std::strlen(msg);
+    fsFileWrite(&f, sz, msg, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+}
+
+void saveConfig(PluginContext* ctx) {
+    if (!ctx || !ctx->sd_ok) return;
+    char dir1[FS_MAX_PATH] = "/kaihen";
+    fsFsCreateDirectory(&ctx->sd, dir1);
+
+    char buf[256];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "enabled=%u\ntelemetry=%u\nlogging=%u\nvi_overlay=%u\n",
+        static_cast<unsigned>(ctx->settings[Set_Enabled].value),
+        static_cast<unsigned>(ctx->settings[Set_Telemetry].value),
+        static_cast<unsigned>(ctx->settings[Set_Logging].value),
+        static_cast<unsigned>(ctx->settings[Set_ViOverlay].value));
+    if (n <= 0) return;
+
+    char path[FS_MAX_PATH] = {};
+    std::strncpy(path, kConfigPath, sizeof(path) - 1);
+    fsFsDeleteFile(&ctx->sd, path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, path, static_cast<s64>(n), 0)))
+        return;
+
+    FsFile f{};
+    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &f))) {
+        fsFileWrite(&f, 0, buf, static_cast<size_t>(n), FsWriteOption_Flush);
+        fsFileClose(&f);
+    }
+}
+
+void loadConfig(PluginContext* ctx) {
+    if (!ctx || !ctx->sd_ok) return;
+    char path[FS_MAX_PATH] = {};
+    std::strncpy(path, kConfigPath, sizeof(path) - 1);
+
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &f))) {
+        saveConfig(ctx);
+        return;
+    }
+    char buf[512] = {};
+    u64 got = 0;
+    const Result rc = fsFileRead(&f, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+    fsFileClose(&f);
+    if (R_FAILED(rc) || got == 0)
+        return;
+    buf[got] = '\0';
+
+    char* p = buf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* eq = std::strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            const char* key = p;
+            const u8 val = static_cast<u8>(std::strtoul(eq + 1, nullptr, 10) ? 1 : 0);
+            for (int i = 0; i < Set_Count; ++i) {
+                if (std::strcmp(key, ctx->settings[i].key) == 0)
+                    ctx->settings[i].value = val;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+void sanitizeId(const char* src, char* dst, size_t dst_sz) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 1 < dst_sz; ++i) {
+        const char c = src[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-')
+            dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+bool modCfgGetInt(PluginContext* ctx, const char* mod_id, const char* key,
+                  int32_t default_val, int32_t* out_val) {
+    if (out_val) *out_val = default_val;
+    if (!ctx || !ctx->sd_ok || !mod_id || !key) return false;
+    char safe_mod[24];
+    sanitizeId(mod_id, safe_mod, sizeof(safe_mod));
+    if (!safe_mod[0]) return false;
+
+    char path[FS_MAX_PATH] = {};
+    std::snprintf(path, sizeof(path), "/kaihen/overlay/config/%s.ini", safe_mod);
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &f)))
+        return false;
+
+    char buf[1024] = {};
+    u64 got = 0;
+    const Result rc = fsFileRead(&f, 0, buf, sizeof(buf) - 1, FsReadOption_None, &got);
+    fsFileClose(&f);
+    if (R_FAILED(rc) || got == 0)
+        return false;
+    buf[got] = '\0';
+
+    char* p = buf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* eq = std::strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            if (std::strcmp(p, key) == 0) {
+                if (out_val) *out_val = static_cast<int32_t>(std::strtol(eq + 1, nullptr, 10));
+                return true;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32_t val) {
+    if (!ctx || !ctx->sd_ok || !mod_id || !key) return false;
+    char safe_mod[24];
+    char safe_key[24];
+    sanitizeId(mod_id, safe_mod, sizeof(safe_mod));
+    sanitizeId(key, safe_key, sizeof(safe_key));
+    if (!safe_mod[0] || !safe_key[0]) return false;
+
+    char d1[FS_MAX_PATH] = "/kaihen";
+    char d2[FS_MAX_PATH] = "/kaihen/overlay";
+    char d3[FS_MAX_PATH] = "/kaihen/overlay/config";
+    fsFsCreateDirectory(&ctx->sd, d1);
+    fsFsCreateDirectory(&ctx->sd, d2);
+    fsFsCreateDirectory(&ctx->sd, d3);
+
+    char path[FS_MAX_PATH] = {};
+    std::snprintf(path, sizeof(path), "/kaihen/overlay/config/%s.ini", safe_mod);
+
+    // Read existing lines (up to 1 KiB), update matching key or append.
+    char inbuf[1024] = {};
+    FsFile rf{};
+    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Read, &rf))) {
+        u64 got = 0;
+        if (R_SUCCEEDED(fsFileRead(&rf, 0, inbuf, sizeof(inbuf) - 1, FsReadOption_None, &got)))
+            inbuf[got] = '\0';
+        fsFileClose(&rf);
+    }
+
+    char outbuf[1280] = {};
+    size_t out_len = 0;
+    bool replaced = false;
+    char* p = inbuf;
+    while (*p) {
+        char* nl = std::strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* eq = std::strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            int w = 0;
+            if (std::strcmp(p, safe_key) == 0) {
+                w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+                                  "%s=%d\n", safe_key, static_cast<int>(val));
+                replaced = true;
+            } else {
+                w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+                                  "%s=%s\n", p, eq + 1);
+            }
+            if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(outbuf))
+                out_len += static_cast<size_t>(w);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!replaced) {
+        const int w = std::snprintf(outbuf + out_len, sizeof(outbuf) - out_len,
+                                    "%s=%d\n", safe_key, static_cast<int>(val));
+        if (w > 0 && out_len + static_cast<size_t>(w) < sizeof(outbuf))
+            out_len += static_cast<size_t>(w);
+    }
+
+    fsFsDeleteFile(&ctx->sd, path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, path, static_cast<s64>(out_len), 0)))
+        return false;
+    FsFile wf{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, path, FsOpenMode_Write, &wf)))
+        return false;
+    const Result wrc = fsFileWrite(&wf, 0, outbuf, out_len, FsWriteOption_Flush);
+    fsFileClose(&wf);
+    return R_SUCCEEDED(wrc);
+}
+
+bool initPluginHid() {
+    if (R_FAILED(hidInitialize()))
+        return false;
+    constexpr u32 kNativeNpadRevision = 5;
+    const u32 styles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
+    const HidNpadIdType ids[] = {
+        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+        HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+        HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+    };
+    if (R_FAILED(hidActivateNpadWithRevision(kNativeNpadRevision)) ||
+        R_FAILED(hidSetSupportedNpadStyleSet(styles)) ||
+        R_FAILED(hidSetSupportedNpadIdType(ids, sizeof(ids) / sizeof(ids[0])))) {
+        hidExit();
+        return false;
+    }
+    return true;
+}
+
+uint64_t pollPluginButtons(bool hid_ok) {
+    if (!hid_ok) return 0;
+    constexpr HidNpadIdType ids[] = {
+        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+        HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+        HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+    };
+    uint64_t combined = 0;
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        HidNpadSystemExtState st{};
+        if (hidGetNpadStatesSystemExt(ids[i], &st, 1) == 1 &&
+            (st.attributes & HidNpadAttribute_IsConnected)) {
+            combined |= st.buttons;
+        }
+    }
+    return combined;
+}
+
+Result onSettingApply(void* raw_ctx, const KaihenPluginSetting* setting) {
+    auto* ctx = static_cast<PluginContext*>(raw_ctx);
+    if (!ctx || !setting) return 0;
+    mutexLock(&ctx->lock);
+    saveConfig(ctx);
+    char line[128];
+    std::snprintf(line, sizeof(line), "setting %s=%u\n",
+                  setting->key, static_cast<unsigned>(setting->value));
+    logPlugin(ctx, line);
+    mutexUnlock(&ctx->lock);
+    return 0;
+}
+
+Result handleCommand(u32 command_id, const void* input, size_t input_size,
+                     void* output, size_t* output_size, void* raw_ctx) {
+    auto* ctx = static_cast<PluginContext*>(raw_ctx);
+    *output_size = 0;
+
+    if (command_id == KaihenPluginSettingsCommand_GetInfo ||
+        command_id == KaihenPluginSettingsCommand_GetSetting ||
+        command_id == KaihenPluginSettingsCommand_SetSetting) {
+        return kaihenPluginSettingsHandle(&ctx->settings_table, command_id,
+                                          input, input_size, output, output_size);
+    }
+
+    switch (command_id) {
+    case MangoHudCmd_SubmitFrame:
+        if (!input || input_size < sizeof(MangoHudFrameSample))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        mutexLock(&ctx->lock);
+        if (ctx->settings[Set_Enabled].value) {
+            MangoHudFrameSample incoming{};
+            std::memcpy(&incoming, input, sizeof(MangoHudFrameSample));
+            if (incoming.frametime_us == 0) {
+                char line[128];
+                std::snprintf(line, sizeof(line),
+                              "[hook ping] pid=%016llx hooks=0x%x mods=%u\n",
+                              static_cast<unsigned long long>(incoming.program_id),
+                              static_cast<unsigned>(incoming.width),
+                              static_cast<unsigned>(incoming.height));
+                logPlugin(ctx, line);
+            } else {
+                ctx->latest_frame = incoming;
+                ctx->tracker.pushFrametimeUs(ctx->latest_frame.frametime_us);
+                ++ctx->frame_seq;
+                if (ctx->frame_seq == 1) {
+                    char line[128];
+                    std::snprintf(line, sizeof(line),
+                                  "[first frame] pid=%016llx api=%u ft=%uus\n",
+                                  static_cast<unsigned long long>(incoming.program_id),
+                                  static_cast<unsigned>(incoming.api),
+                                  static_cast<unsigned>(incoming.frametime_us));
+                    logPlugin(ctx, line);
+                }
+            }
+        }
+        mutexUnlock(&ctx->lock);
+        return 0;
+
+    case MangoHudCmd_GetTelemetry:
+        mutexLock(&ctx->lock);
+        std::memcpy(output, &ctx->latest_telemetry, sizeof(MangoHudTelemetry));
+        mutexUnlock(&ctx->lock);
+        *output_size = sizeof(MangoHudTelemetry);
+        return 0;
+
+    case MangoHudCmd_ResetSession:
+        mutexLock(&ctx->lock);
+        std::memset(&ctx->latest_frame, 0, sizeof(ctx->latest_frame));
+        ctx->tracker.reset();
+        ctx->frame_seq = 0;
+        mutexUnlock(&ctx->lock);
+        return 0;
+
+    case MangoHudCmd_LogText:
+        if (!input || input_size == 0)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        mutexLock(&ctx->lock);
+        {
+            char msg[80] = {};
+            size_t n = input_size < 63 ? input_size : 63;
+            std::memcpy(msg, input, n);
+            msg[n] = '\0';
+            char line[96];
+            std::snprintf(line, sizeof(line), "[hook] %s\n", msg);
+            logPlugin(ctx, line);
+        }
+        mutexUnlock(&ctx->lock);
+        return 0;
+
+    case MangoHudCmd_GetButtons: {
+        const uint64_t btns = pollPluginButtons(ctx->hid_ok);
+        std::memcpy(output, &btns, sizeof(btns));
+        *output_size = sizeof(btns);
+        return 0;
+    }
+
+    case MangoHudCmd_CfgGetInt: {
+        if (!input || input_size < sizeof(MangoHudCfgReq))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        MangoHudCfgReq req{};
+        std::memcpy(&req, input, sizeof(req));
+        req.mod_id[sizeof(req.mod_id) - 1] = '\0';
+        req.key[sizeof(req.key) - 1] = '\0';
+        int32_t out_val = req.value;
+        mutexLock(&ctx->lock);
+        modCfgGetInt(ctx, req.mod_id, req.key, req.value, &out_val);
+        mutexUnlock(&ctx->lock);
+        std::memcpy(output, &out_val, sizeof(out_val));
+        *output_size = sizeof(out_val);
+        return 0;
+    }
+
+    case MangoHudCmd_CfgSetInt: {
+        if (!input || input_size < sizeof(MangoHudCfgReq))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        MangoHudCfgReq req{};
+        std::memcpy(&req, input, sizeof(req));
+        req.mod_id[sizeof(req.mod_id) - 1] = '\0';
+        req.key[sizeof(req.key) - 1] = '\0';
+        mutexLock(&ctx->lock);
+        const bool ok = modCfgSetInt(ctx, req.mod_id, req.key, req.value);
+        mutexUnlock(&ctx->lock);
+        return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+
+    default:
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+}
+
+} // namespace
+
+int main(void) {
+    Handle ready = INVALID_HANDLE;
+    Handle control = INVALID_HANDLE;
+    Result rc = pluginRuntimeInitializeWithService(&ready, &control);
+    if (R_FAILED(rc))
+        return rc;
+
+    PluginContext ctx{};
+    mutexInit(&ctx.lock);
+    ctx.settings_table.name     = "MangoHud";
+    ctx.settings_table.settings = ctx.settings;
+    ctx.settings_table.count    = Set_Count;
+    ctx.settings_table.apply    = onSettingApply;
+    ctx.settings_table.context  = &ctx;
+
+    PluginService server{};
+    rc = pluginServiceStart(&server, control, handleCommand, &ctx);
+    if (R_FAILED(rc)) {
+        pluginRuntimeExit();
+        return rc;
+    }
+
+    // Signal bootstrap immediately — never touch extra SM services before ready!
+    svcSignalEvent(ready);
+
+    // Let bootstrap finish HEN + other plugins cleanly before opening FS/sensors.
+    svcSleepThread(3000000000LL);
+
+    if (R_SUCCEEDED(setsysInitialize())) {
+        SetSysFirmwareVersion fw{};
+        if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+            hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+        setsysExit();
+    }
+
+    if (R_SUCCEEDED(fsInitialize()) && R_SUCCEEDED(fsOpenSdCardFileSystem(&ctx.sd)))
+        ctx.sd_ok = true;
+
+    ctx.hid_ok = initPluginHid();
+    loadConfig(&ctx);
+
+    {
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "=== mangohud.nso started: enabled=%u telemetry=%u logging=%u vi_overlay=%u ===\n",
+                      static_cast<unsigned>(ctx.settings[Set_Enabled].value),
+                      static_cast<unsigned>(ctx.settings[Set_Telemetry].value),
+                      static_cast<unsigned>(ctx.settings[Set_Logging].value),
+                      static_cast<unsigned>(ctx.settings[Set_ViOverlay].value));
+        logPlugin(&ctx, line);
+    }
+
+    mangohud::TelemetrySampler sampler;
+    bool sampler_inited = false;
+    mangohud::ViOverlay overlay;
+    bool vi_attempted = false;
+
+    uint32_t tick = 0;
+    uint64_t last_logged_seq = 0;
+
+    // 10 Hz loop: responds to live enable/disable changes from ounce-hbmenu.
+    while (true) {
+        const bool enabled   = ctx.settings[Set_Enabled].value != 0;
+        const bool want_tel  = enabled && (ctx.settings[Set_Telemetry].value != 0);
+        const bool want_vi   = enabled && (ctx.settings[Set_ViOverlay].value != 0);
+
+        if (want_tel && !sampler_inited) {
+            sampler.initialize();
+            sampler_inited = true;
+            logPlugin(&ctx, "mangohud.nso: sampler_ok\n");
+        } else if (!want_tel && sampler_inited) {
+            sampler.shutdown();
+            sampler_inited = false;
+        }
+
+        if (want_vi && !vi_attempted) {
+            vi_attempted = true;
+            int vi_tier = -1;
+            const Result vi_rc = overlay.initialize(&vi_tier);
+            char line[128];
+            std::snprintf(line, sizeof(line),
+                          "mangohud.nso: vi_rc=0x%x tier=%d ready=%d\n",
+                          vi_rc, vi_tier, overlay.isReady() ? 1 : 0);
+            logPlugin(&ctx, line);
+        } else if (!want_vi && overlay.isReady()) {
+            overlay.shutdown();
+            vi_attempted = false;
+        }
+
+        if (sampler_inited && (tick % 5u) == 0u) {
+            MangoHudTelemetry snap{};
+            sampler.sample(snap);
+            mutexLock(&ctx.lock);
+            ctx.latest_telemetry = snap;
+            mutexUnlock(&ctx.lock);
+        }
+
+        if (enabled && (overlay.isReady() || (ctx.sd_ok && (tick % 50u) == 0u))) {
+            mangohud::FrameStats stats{};
+            float graph[mangohud::FrametimeTracker::kGraphSize];
+            size_t graph_n = 0;
+            MangoHudFrameSample frame{};
+            MangoHudTelemetry tel{};
+            uint64_t seq = 0;
+
+            mutexLock(&ctx.lock);
+            stats   = ctx.tracker.computeStats();
+            graph_n = ctx.tracker.copyGraphMs(graph, mangohud::FrametimeTracker::kGraphSize);
+            frame   = ctx.latest_frame;
+            tel     = ctx.latest_telemetry;
+            seq     = ctx.frame_seq;
+            mutexUnlock(&ctx.lock);
+
+            if (overlay.isReady())
+                overlay.draw(stats, graph, graph_n, frame, tel, seq > 0);
+
+            if (ctx.sd_ok && seq != last_logged_seq && (tick % 50u) == 0u) {
+                last_logged_seq = seq;
+                char line[128];
+                std::snprintf(line, sizeof(line),
+                              "frames=%llu fps=%.1f ft=%.1fms api=%u pid=%016llx\n",
+                              static_cast<unsigned long long>(seq), stats.fps_avg, stats.frametime_avg_ms,
+                              static_cast<unsigned>(frame.api), static_cast<unsigned long long>(frame.program_id));
+                logPlugin(&ctx, line);
+            }
+        }
+
+        ++tick;
+        svcSleepThread(100000000LL); // 100 ms
+    }
+
+    if (overlay.isReady()) overlay.shutdown();
+    pluginServiceStop(&server);
+    if (sampler_inited) sampler.shutdown();
+    if (ctx.sd_ok) {
+        fsFsClose(&ctx.sd);
+        fsExit();
+    }
+    pluginRuntimeExit();
+    return 0;
+}
