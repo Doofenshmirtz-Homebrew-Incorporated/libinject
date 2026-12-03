@@ -51,10 +51,10 @@ Outputs:
 | File | What it is |
 | --- | --- |
 | `hook/deploy/subsdk9` | Standalone `libinject` in-game runtime (no overlays baked in). Also embedded in the manager NRO. |
-| `modules/build/mangohud.nso` | Standalone drop-in MangoHud overlay (~6 KiB) for `sdmc:/kaihen/modules/`. |
-| `modules/build/sample_mod.nso` | Minimal standalone drop-in example overlay (~4 KiB) for `sdmc:/kaihen/modules/`. |
+| `modules/build/mangohud.nso` | Standalone drop-in MangoHud **in-game overlay** (~6 KiB) → `sdmc:/kaihen/modules/mangohud.nso`. |
+| `modules/build/sample_mod.nso` | Minimal standalone drop-in example overlay (~4 KiB) → `sdmc:/kaihen/modules/`. |
 | `overlay/build/libinject-manager.nro` | **libinject Manager**: toggle installed overlays in `/kaihen/modules/`, toggle LayeredFS auto-inject, or install `subsdk9` per game. |
-| `overlay/build/mangohud.nso` | Optional resident kaiHEN helper plugin (hardware telemetry + saving config to SD). |
+| `overlay/build/mangohud.nso` | Resident kaiHEN **helper plugin** (~119 KiB) → `sdmc:/kaihen/plugins/mangohud.nso` (hardware telemetry + `/kaihen/config/` persistence + `/kaihen/logs/`). **Different binary from `modules/build/mangohud.nso` — install both into their respective folders for full sensors & saved settings.** |
 
 `hook/deploy/main.npdm` is also produced but isn't used; LayeredFS ignores it.
 
