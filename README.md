@@ -18,12 +18,17 @@ To build:
   - devkitA64 (tested with `aarch64-none-elf-gcc` 16.1.0)
   - libounce (`switch2_cpu.mk`, `switch_rules`, `switch.specs`, `-lounce`)
   - the usual tools: `elf2nso`, `elf2nro`, `nacptool`
-- libkaihen, built, with its headers and `build/libkaihen_plugin.a`.
-  The path defaults to my local checkout, so point it at yours:
+- Our custom [libokaihen](https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
+  (includes `<kaihen/plugin_settings.h>` and `build/libkaihen_plugin.a`; vanilla upstream
+  `kaiHEN`'s `libkaihen` does not include `plugin_settings.h`). Clone and build it next to
+  this repo (auto-detected at `../libokaihen` or `third_party/libokaihen`), or pass `KAIHEN_DIR`:
   ```sh
-  make KAIHEN_DIR=../kaihen/libkaihen
+  git clone https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git ../libokaihen
+  make -C ../libokaihen
+  make -j$(nproc)
+  # Or with a custom path (relative paths work; KAIHEN_INCLUDE defaults to $(KAIHEN_DIR)/include):
+  make KAIHEN_DIR=../libokaihen
   ```
-  (Relative paths work; `KAIHEN_INCLUDE` defaults to `$(KAIHEN_DIR)/include`.)
 - Host `gcc`/`g++` with ASan/UBSan, only for `make test`.
 
 Dear ImGui (1.91.8) and drako3d are vendored in `third_party/`, nothing to fetch.

@@ -9,7 +9,14 @@
 DEVKITPRO ?= /opt/devkitpro
 export DEVKITPRO
 
-KAIHEN_DIR     ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+# Auto-detect custom libokaihen (https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
+ifneq ($(wildcard third_party/libokaihen/include/kaihen/plugin_settings.h),)
+KAIHEN_DIR ?= third_party/libokaihen
+else ifneq ($(wildcard ../libokaihen/include/kaihen/plugin_settings.h),)
+KAIHEN_DIR ?= ../libokaihen
+else
+KAIHEN_DIR ?= ../civ7-fs-kaihen/kaihen/libkaihen
+endif
 KAIHEN_INCLUDE ?= $(KAIHEN_DIR)/include
 KAIHEN_DIR_ABS     := $(abspath $(KAIHEN_DIR))
 KAIHEN_INCLUDE_ABS := $(abspath $(KAIHEN_INCLUDE))

@@ -47,7 +47,7 @@ CFLAGS	:=	-g -Wall -Werror -O3 \
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -D__SWITCH2__ -D__RTLD_6XX__
 
-KAIHEN_DIR     ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+KAIHEN_DIR     ?= ../../libokaihen
 KAIHEN_INCLUDE ?= $(KAIHEN_DIR)/include
 CFLAGS	+= $(EXL_CFLAGS) -I"$(KAIHEN_INCLUDE)" -I"$(DEVKITPRO)/libounce/include" -I"$(DEVKITPRO)/portlibs/switch2/include" -I"$(TOPDIR)/../third_party/imgui" -DIMGUI_DISABLE_OBSOLETE_FUNCTIONS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS -I$(ROOT_SOURCE) $(addprefix -I,$(MODULES))
 

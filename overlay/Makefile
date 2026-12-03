@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 DEVKITPRO       ?= /opt/devkitpro
 LIBOUNCE        ?= $(DEVKITPRO)/libounce
-KAIHEN_DIR      ?= /home/miella/Documents/ns2/civ7-fs-kaihen/kaihen/libkaihen
+KAIHEN_DIR      ?= ../../libokaihen
 KAIHEN_INCLUDE  ?= $(KAIHEN_DIR)/include
 DRAKO3D_DIR     ?= ../third_party/drako3d
 IMGUI_DIR       ?= ../third_party/imgui
