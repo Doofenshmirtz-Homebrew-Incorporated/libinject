@@ -36,6 +36,12 @@ enum class HubLayout : int {
     TeslaDrawer = 1, ///< Left-anchored 380x600 Tesla-style drill-in drawer
 };
 
+enum class FlipYMode : int {
+    Auto    = 0, ///< Auto-detect via nvnDeviceGetWindowOriginMode (LOWER_LEFT -> flip)
+    Normal  = 1, ///< Force top-down (UPPER_LEFT)
+    Flipped = 2, ///< Force vertically flipped (LOWER_LEFT / OpenGL)
+};
+
 /// Platform callbacks supplied by subsdk9 (or test mocks on Linux host).
 struct HostCallbacks {
     uintptr_t (*resolve_symbol)(const char* name) = nullptr;
@@ -107,6 +113,10 @@ void hostSetHubSize(int w, int h);
 int  hostGetUiScalePercent();
 void hostSetUiScalePercent(int pct);
 void hostApplySizePreset(int preset_idx); // 0=Small, 1=Medium, 2=Large, 3=XL
+
+/// Vertical orientation override (persisted in overlay.flip_y; default Auto).
+FlipYMode hostGetFlipYMode();
+void      hostSetFlipYMode(FlipYMode mode);
 
 /// Introspection for the built-in Modules overview tab.
 struct HostEntrySummary {

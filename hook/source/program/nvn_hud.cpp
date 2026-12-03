@@ -44,6 +44,8 @@ using NVNcommandHandle = uint64_t;
 constexpr int kNvnPoolFlagsCpuUncachedGpuCached = 0x02 | 0x20;
 constexpr int kNvnCopyFlagsNone                 = 0;
 constexpr int kNvnBarrierOrderFragments         = 0x04;
+constexpr int kNvnWindowOriginLowerLeft         = 0;
+constexpr int kNvnWindowOriginUpperLeft         = 1;
 
 // Official NVN1 color format enum values (32-bit SDR + 64-bit HDR).
 constexpr int kNvnFormatRGBA8     = 0x25;
@@ -98,6 +100,7 @@ struct NvnProcs {
     int (*textureGetWidth)(const void*) = nullptr;
     int (*textureGetHeight)(const void*) = nullptr;
     int (*textureGetFormat)(const void*) = nullptr;
+    int (*deviceGetWindowOriginMode)(const void*) = nullptr;
 };
 
 NvnProcs    g_nvn{};
@@ -177,22 +180,35 @@ inline uint32_t packPixel32(uint8_t r, uint8_t g, uint8_t b, uint8_t a, PixelPac
     }
 }
 
-void packRgbToStaging32(const uint8_t* src, uint32_t* dst, int pixels, PixelPacking pack) {
-    for (int i = 0; i < pixels; ++i) {
-        dst[i] = packPixel32(src[0], src[1], src[2], 240, pack);
-        src += 3;
+void packRgbToStaging32(const uint8_t* src, uint32_t* dst,
+                        int w, int h, PixelPacking pack, bool flip_y) {
+    for (int y = 0; y < h; ++y) {
+        const int sy = flip_y ? (h - 1 - y) : y;
+        const uint8_t* row = src + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3u;
+        uint32_t* out = dst + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            out[x] = packPixel32(row[0], row[1], row[2], 240, pack);
+            row += 3;
+        }
     }
 }
 
-void packRgbToStaging64(const uint8_t* src, uint16_t* dst, int pixels) {
+void packRgbToStaging64Rows(const uint8_t* src, uint16_t* dst,
+                            int w, int h, int ty_start, int rows, bool flip_y) {
     const uint16_t a_half = floatToHalf(1.0f);
-    for (int i = 0; i < pixels; ++i) {
-        dst[0] = srgbByteToLinearHalf(src[0]);
-        dst[1] = srgbByteToLinearHalf(src[1]);
-        dst[2] = srgbByteToLinearHalf(src[2]);
-        dst[3] = a_half;
-        src += 3;
-        dst += 4;
+    for (int r = 0; r < rows; ++r) {
+        const int ty = ty_start + r;
+        const int sy = flip_y ? (h - 1 - ty) : ty;
+        const uint8_t* row = src + static_cast<size_t>(sy) * static_cast<size_t>(w) * 3u;
+        uint16_t* out = dst + static_cast<size_t>(r) * static_cast<size_t>(w) * 4u;
+        for (int x = 0; x < w; ++x) {
+            out[0] = srgbByteToLinearHalf(row[0]);
+            out[1] = srgbByteToLinearHalf(row[1]);
+            out[2] = srgbByteToLinearHalf(row[2]);
+            out[3] = a_half;
+            row += 3;
+            out += 4;
+        }
     }
 }
 
@@ -288,16 +304,16 @@ void* findWindowTexture(void* window, int texture_index, const void** out_device
 }
 
 void blitPanelFp16Strips(void* queue, void* dst_tex, size_t staging_off, size_t cmd_off,
-                         const uint8_t* rgb, int w, int h, int dst_x, int dst_y) {
+                         const uint8_t* rgb, int w, int h, int dst_x, int dst_y, bool flip_y) {
     const int half_h = h / 2;
     const int strip_heights[2] = { half_h, h - half_h };
     const int strip_yoffs[2]   = { 0, half_h };
 
     for (int s = 0; s < 2; ++s) {
         if (strip_heights[s] <= 0) continue;
-        packRgbToStaging64(rgb + static_cast<size_t>(strip_yoffs[s]) * static_cast<size_t>(w) * 3u,
-                           reinterpret_cast<uint16_t*>(g_pool_backing + staging_off),
-                           w * strip_heights[s]);
+        packRgbToStaging64Rows(rgb,
+                               reinterpret_cast<uint16_t*>(g_pool_backing + staging_off),
+                               w, h, strip_yoffs[s], strip_heights[s], flip_y);
         __asm__ volatile("dsb sy" ::: "memory");
 
         g_nvn.commandBufferAddCommandMemory(g_cmdbuf_obj, g_pool_obj, static_cast<ptrdiff_t>(cmd_off), kCmdBytes);
@@ -358,6 +374,7 @@ void nvnHudInitProcs(const void* device, NvnGetProcFn get_proc) {
     load(g_nvn.textureGetWidth,                  "nvnTextureGetWidth");
     load(g_nvn.textureGetHeight,                 "nvnTextureGetHeight");
     load(g_nvn.textureGetFormat,                 "nvnTextureGetFormat");
+    load(g_nvn.deviceGetWindowOriginMode,        "nvnDeviceGetWindowOriginMode");
 
     g_procs_ready =
         g_nvn.memoryPoolBuilderSetDevice &&
@@ -527,12 +544,20 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     if (!dst_tex)
         return;
 
+    const int origin_mode = (g_nvn.deviceGetWindowOriginMode && active_device)
+                                ? g_nvn.deviceGetWindowOriginMode(active_device)
+                                : kNvnWindowOriginUpperLeft;
+    const ounce_overlay::FlipYMode flip_mode = ounce_overlay::hostGetFlipYMode();
+    const bool flip_y = (flip_mode == ounce_overlay::FlipYMode::Flipped) ? true :
+                        (flip_mode == ounce_overlay::FlipYMode::Normal)  ? false :
+                        (origin_mode == kNvnWindowOriginLowerLeft);
+
     static bool s_diag_logged = false;
     if (!s_diag_logged) {
         s_diag_logged = true;
-        char line[64];
-        std::snprintf(line, sizeof(line), "nvn_hud: procs=%d tex=%dx%d fmt=0x%x dev=%d",
-                      g_procs_ready ? 1 : 0, tex_w, tex_h, fmt, active_device ? 1 : 0);
+        char line[80];
+        std::snprintf(line, sizeof(line), "nvn_hud: procs=%d tex=%dx%d fmt=0x%x origin=%d flip=%d",
+                      g_procs_ready ? 1 : 0, tex_w, tex_h, fmt, origin_mode, flip_y ? 1 : 0);
         mangohudClientLog(line);
     }
 
@@ -591,27 +616,32 @@ void nvnHudRender(void* queue, void* window, int texture_index,
         hy = tex_h - hud_h - kMargin;
 
     const int mx = hub_left_anchor ? kMargin : (tex_w - hub_w) / 2;
-    const int my = (tex_h - hub_h) / 2;
+    int my = (tex_h - hub_h) / 2;
+
+    if (flip_y) {
+        hy = tex_h - hy - hud_h;
+        my = tex_h - my - hub_h;
+    }
 
     if (pack == PixelPacking::RGBA16F) {
         // 8-Bpp HDR path: submit in two half-height strips so existing staging slots suffice.
         if (draw_hud)
-            blitPanelFp16Strips(queue, dst_tex, hud_off, cmd_off, g_hud_rgb, hud_w, hud_h, hx, hy);
+            blitPanelFp16Strips(queue, dst_tex, hud_off, cmd_off, g_hud_rgb, hud_w, hud_h, hx, hy, flip_y);
         if (draw_hub)
             blitPanelFp16Strips(queue, dst_tex, hub_off, cmd_off, g_hub_rgb,
-                                hub_w, hub_h, mx, my);
+                                hub_w, hub_h, mx, my, flip_y);
         return;
     }
 
     if (draw_hud) {
         packRgbToStaging32(g_hud_rgb,
                            reinterpret_cast<uint32_t*>(g_pool_backing + hud_off),
-                           hud_w * hud_h, pack);
+                           hud_w, hud_h, pack, flip_y);
     }
     if (draw_hub) {
         packRgbToStaging32(g_hub_rgb,
                            reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
-                           hub_w * hub_h, pack);
+                           hub_w, hub_h, pack, flip_y);
     }
 
     __asm__ volatile("dsb sy" ::: "memory");

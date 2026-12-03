@@ -281,6 +281,13 @@ void overlaySettingsOnDrawEntry(const OunceOverlayApi* api, void*) {
         hostSetHubSize(cur_w, cur_h);
     if (api->ui.slider_int("UI Scale (%)", &cur_scale, kUiScaleMin, kUiScaleMax))
         hostSetUiScalePercent(cur_scale);
+
+    static constexpr const char* kFlipModes[] = {"Auto (NVN Origin)", "Normal", "Flipped"};
+    int flip_idx = static_cast<int>(hostGetFlipYMode());
+    if (api->ui.combo("Vertical Flip", &flip_idx, kFlipModes, 3)) {
+        hostSetFlipYMode(flip_idx == 1 ? FlipYMode::Normal :
+                         flip_idx == 2 ? FlipYMode::Flipped : FlipYMode::Auto);
+    }
     api->ui.separator();
 
     // Configurable hotkey combo + Tesla-style presets + live recorder.

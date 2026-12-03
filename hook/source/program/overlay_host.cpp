@@ -107,6 +107,7 @@ int            g_drawer_w              = kDrawerW;
 int            g_drawer_h              = kDrawerH;
 int            g_ui_scale_pct          = 100;
 int            g_applied_scale_pct     = 0;
+FlipYMode      g_flip_y_mode           = FlipYMode::Auto;
 ImFont*        g_font_regular          = nullptr;
 ImFont*        g_font_large            = nullptr;
 bool           g_drawer_in_module      = false;
@@ -1007,6 +1008,11 @@ bool hostInit(const HostCallbacks& cbs) {
         g_ui_scale_pct = std::clamp(static_cast<int>(sc), kUiScaleMin, kUiScaleMax);
         g_applied_scale_pct = 0;
         syncUiScaleIfNeeded();
+
+        int32_t fy = 0;
+        cfgGetInt("overlay", "flip_y", 0, &fy);
+        g_flip_y_mode = (fy == 1) ? FlipYMode::Normal :
+                        (fy == 2) ? FlipYMode::Flipped : FlipYMode::Auto;
     }
     g_drawer_in_module = false;
     g_rebind_state = 0;
@@ -1051,6 +1057,7 @@ void hostShutdown() {
     g_drawer_h = kDrawerH;
     g_ui_scale_pct = 100;
     g_applied_scale_pct = 0;
+    g_flip_y_mode = FlipYMode::Auto;
     g_drawer_in_module = false;
     g_rebind_state = 0;
     g_rebind_peak = 0;
@@ -1352,6 +1359,13 @@ void hostApplySizePreset(int preset_idx) {
     cfgSetInt("overlay", "drawer_w", g_drawer_w);
     cfgSetInt("overlay", "drawer_h", g_drawer_h);
     cfgSetInt("overlay", "ui_scale", g_ui_scale_pct);
+}
+
+FlipYMode hostGetFlipYMode() { return g_flip_y_mode; }
+
+void hostSetFlipYMode(FlipYMode mode) {
+    g_flip_y_mode = mode;
+    cfgSetInt("overlay", "flip_y", static_cast<int32_t>(mode));
 }
 
 int hostListEntries(HostEntrySummary* out, int max_out) {
