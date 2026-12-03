@@ -497,6 +497,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                   uint32_t dt_us, const MangoHudTelemetry& tel,
                   uint64_t mem_used_bytes, uint64_t mem_total_bytes,
                   uint64_t buttons,
+                  const MangoHudMouseState* mouse,
                   uint16_t* out_width, uint16_t* out_height) {
     float fps = 0.0f, avg_ms = 0.0f, low1_fps = 0.0f, min_ms = 0.0f, max_ms = 0.0f;
     ounce_overlay::hostRecordFrametimeUs(dt_us, &fps, &avg_ms, &low1_fps, &min_ms, &max_ms);
@@ -534,6 +535,15 @@ void nvnHudRender(void* queue, void* window, int texture_index,
 
     const float dt_sec = dt_us > 0 ? (static_cast<float>(dt_us) * 1e-6f) : (1.0f / 60.0f);
     ounce_overlay::hostBeginFrame(fi, ot, buttons, dt_sec);
+    if (mouse) {
+        ounce_overlay::HostMouseInput hm{};
+        hm.delta_x = mouse->delta_x;
+        hm.delta_y = mouse->delta_y;
+        hm.wheel_y = mouse->wheel_y;
+        hm.buttons = mouse->buttons;
+        hm.active  = (mouse->active != 0);
+        ounce_overlay::hostSetMouseInput(hm);
+    }
 
     int hud_w = 0, hud_h = 0, hud_corner = OUNCE_HUD_TOP_LEFT;
     const bool want_hud = ounce_overlay::hostRenderHud(g_hud_rgb, &hud_w, &hud_h, &hud_corner);
@@ -596,11 +606,12 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     int hub_w = ounce_overlay::kHubW;
     int hub_h = ounce_overlay::kHubH;
     bool hub_left_anchor = false;
+    int hub_x = 0;
+    int hub_y = 0;
     bool draw_hub = false;
     if (want_hub) {
-        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_left_anchor);
-        if (draw_hub && (hub_w <= 0 || hub_h <= 0 ||
-                         tex_w < hub_w + kMargin || tex_h < hub_h + kMargin)) {
+        draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_left_anchor, &hub_x, &hub_y);
+        if (draw_hub && (hub_w <= 0 || hub_h <= 0 || tex_w < hub_w || tex_h < hub_h)) {
             draw_hub = false;
         }
     }
@@ -615,8 +626,12 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     if (hud_corner == OUNCE_HUD_BOTTOM_LEFT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
         hy = tex_h - hud_h - kMargin;
 
-    const int mx = hub_left_anchor ? kMargin : (tex_w - hub_w) / 2;
-    int my = (tex_h - hub_h) / 2;
+    int mx = hub_x;
+    int my = hub_y;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    if (mx + hub_w > tex_w) mx = tex_w - hub_w;
+    if (my + hub_h > tex_h) my = tex_h - hub_h;
 
     if (flip_y) {
         hy = tex_h - hy - hud_h;

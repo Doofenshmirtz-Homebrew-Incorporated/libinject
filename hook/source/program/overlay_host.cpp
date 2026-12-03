@@ -120,6 +120,18 @@ int            g_rebind_state          = 0; // 0=idle, 1=wait_release, 2=capturi
 uint64_t       g_rebind_peak           = 0;
 float          g_rebind_timer          = 0.0f;
 
+// Switch 2 Joy-Con 2 (nmouse) / USB mouse cursor, drag-move & drag-resize state.
+HostMouseInput g_mouse_in{};
+bool           g_mouse_visible         = false;
+float          g_mouse_x               = 310.0f;
+float          g_mouse_y               = 220.0f;
+uint32_t       g_prev_mouse_buttons    = 0;
+bool           g_hub_pos_custom        = false;
+int            g_hub_pos_x             = 0;
+int            g_hub_pos_y             = 0;
+bool           g_dragging_hub          = false;
+bool           g_resizing_hub          = false;
+
 OunceFrameInfo g_frame_info{};
 OunceTelemetry g_telemetry{};
 
@@ -1027,6 +1039,16 @@ bool hostInit(const HostCallbacks& cbs) {
     g_rebind_state = 0;
     g_rebind_peak = 0;
     g_rebind_timer = 0.0f;
+    g_mouse_in = HostMouseInput{};
+    g_mouse_visible = false;
+    g_mouse_x = static_cast<float>(g_hub_w) * 0.5f;
+    g_mouse_y = static_cast<float>(g_hub_h) * 0.5f;
+    g_prev_mouse_buttons = 0;
+    g_hub_pos_custom = false;
+    g_hub_pos_x = 0;
+    g_hub_pos_y = 0;
+    g_dragging_hub = false;
+    g_resizing_hub = false;
 
     // Fire deferred on_init() for any sibling subsdk modules registered prior to hostInit().
     ensureValidSelection();
@@ -1075,6 +1097,16 @@ void hostShutdown() {
     g_rebind_state = 0;
     g_rebind_peak = 0;
     g_rebind_timer = 0.0f;
+    g_mouse_in = HostMouseInput{};
+    g_mouse_visible = false;
+    g_mouse_x = 310.0f;
+    g_mouse_y = 220.0f;
+    g_prev_mouse_buttons = 0;
+    g_hub_pos_custom = false;
+    g_hub_pos_x = 0;
+    g_hub_pos_y = 0;
+    g_dragging_hub = false;
+    g_resizing_hub = false;
 }
 
 void hostRecordFrametimeUs(uint32_t dt_us,
@@ -1181,6 +1213,8 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
                 g_drawer_in_module = false;
                 g_focus_body = false;
                 g_want_pane_focus = true;
+                g_dragging_hub = false;
+                g_resizing_hub = false;
             }
             apiSetOverlayOpen(next_open);
         } else if (!combo) {
@@ -1272,8 +1306,14 @@ void hostSetOverlayOpen(bool open) {
         g_drawer_in_module = false;
         g_focus_body = false;
         g_want_pane_focus = true;
+        g_dragging_hub = false;
+        g_resizing_hub = false;
     }
     apiSetOverlayOpen(open);
+}
+
+void hostSetMouseInput(const HostMouseInput& mouse) {
+    g_mouse_in = mouse;
 }
 
 uint64_t hostGetToggleCombo() { return g_toggle_combo; }
@@ -1324,6 +1364,7 @@ HubLayout hostGetLayout() { return g_hub_layout; }
 
 void hostSetLayout(HubLayout layout) {
     g_hub_layout = layout;
+    g_hub_pos_custom = false;
     if (layout == HubLayout::TeslaDrawer)
         g_drawer_in_module = true; // stay on current tab when switching layout from Overlay tab
     cfgSetInt("overlay", "layout", static_cast<int32_t>(layout));
@@ -1451,33 +1492,137 @@ bool hostSelectEntrySlot(int32_t slot) {
     return true;
 }
 
-bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anchor) {
+bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anchor,
+                   int* out_pos_x, int* out_pos_y) {
     if (!g_inited || !g_overlay_open || !out_rgb)
         return false;
 
     syncUiScaleIfNeeded();
 
     const bool is_drawer = (g_hub_layout == HubLayout::TeslaDrawer);
-    int render_w = is_drawer ? g_drawer_w : g_hub_w;
-    int render_h = is_drawer ? g_drawer_h : g_hub_h;
-
-    // Auto-clamp to active swapchain so XL presets never fail to draw on 720p/1080p screens.
-    if (g_frame_info.swapchain_width >= 320u && g_frame_info.swapchain_height >= 240u) {
-        const int max_fit_w = static_cast<int>(g_frame_info.swapchain_width)  - 64;
-        const int max_fit_h = static_cast<int>(g_frame_info.swapchain_height) - 64;
-        if (render_w > max_fit_w) render_w = std::max(240, max_fit_w);
-        if (render_h > max_fit_h) render_h = std::max(200, max_fit_h);
-    }
+    const int min_w = is_drawer ? kDrawerMinW : kHubMinW;
+    const int min_h = is_drawer ? kDrawerMinH : kHubMinH;
     const int max_w = is_drawer ? kDrawerMaxW : kHubMaxW;
     const int max_h = is_drawer ? kDrawerMaxH : kHubMaxH;
-    render_w = std::clamp(render_w, 240, max_w);
-    render_h = std::clamp(render_h, 200, max_h);
-
+    const int tex_w = static_cast<int>(g_frame_info.swapchain_width);
+    const int tex_h = static_cast<int>(g_frame_info.swapchain_height);
     const float ui_scale = static_cast<float>(g_ui_scale_pct) * 0.01f;
+
+    auto computeClampedSize = [&]() {
+        int rw = is_drawer ? g_drawer_w : g_hub_w;
+        int rh = is_drawer ? g_drawer_h : g_hub_h;
+        if (tex_w >= 320 && tex_h >= 240) {
+            const int max_fit_w = tex_w - 64;
+            const int max_fit_h = tex_h - 64;
+            if (rw > max_fit_w) rw = std::max(240, max_fit_w);
+            if (rh > max_fit_h) rh = std::max(200, max_fit_h);
+        }
+        rw = std::clamp(rw, 240, max_w);
+        rh = std::clamp(rh, 200, max_h);
+        return std::pair<int, int>{rw, rh};
+    };
+
+    auto [render_w, render_h] = computeClampedSize();
+
+    // Compute or clamp Hub screen position (supports dragging anywhere on screen!).
+    const int default_x = is_drawer ? 32 : ((tex_w > render_w) ? (tex_w - render_w) / 2 : 0);
+    const int default_y = (tex_h > render_h) ? (tex_h - render_h) / 2 : 0;
+    if (!g_hub_pos_custom) {
+        g_hub_pos_x = default_x;
+        g_hub_pos_y = default_y;
+    }
+
+    // Process Switch 2 Joy-Con 2 (nmouse) / USB mouse input: move, drag-titlebar, drag-resize, click, scroll.
+    const HostMouseInput m = g_mouse_in;
+    g_mouse_in.delta_x = 0;
+    g_mouse_in.delta_y = 0;
+    g_mouse_in.wheel_y = 0;
+
+    const bool mouse_moved   = (m.delta_x != 0 || m.delta_y != 0 || m.wheel_y != 0);
+    const bool mouse_left    = (m.buttons & 1u) != 0;
+    const bool mouse_right   = (m.buttons & 2u) != 0;
+    const bool mouse_middle  = (m.buttons & 4u) != 0;
+    const bool left_pressed  = mouse_left && ((g_prev_mouse_buttons & 1u) == 0);
+    const bool left_released = !mouse_left && ((g_prev_mouse_buttons & 1u) != 0);
+    g_prev_mouse_buttons = m.buttons;
+
+    if (m.active && (mouse_moved || m.buttons != 0)) {
+        if (!g_mouse_visible) {
+            g_mouse_visible = true;
+            g_mouse_x = std::clamp(g_mouse_x, 0.0f, static_cast<float>(render_w - 1));
+            g_mouse_y = std::clamp(g_mouse_y, 0.0f, static_cast<float>(render_h - 1));
+        }
+    } else if (g_buttons_pressed & (OUNCE_BTN_UP | OUNCE_BTN_DOWN | OUNCE_BTN_LEFT | OUNCE_BTN_RIGHT)) {
+        g_mouse_visible = false;
+    }
+
+    const float title_h = 28.0f * ui_scale;
+    const float grip_sz = 24.0f * ui_scale;
+    const float dx = static_cast<float>(m.delta_x);
+    const float dy = static_cast<float>(m.delta_y);
+
+    if (g_mouse_visible && left_pressed) {
+        if (g_mouse_x >= static_cast<float>(render_w) - grip_sz &&
+            g_mouse_y >= static_cast<float>(render_h) - grip_sz) {
+            g_resizing_hub = true;
+        } else if (g_mouse_y >= 0.0f && g_mouse_y < title_h) {
+            g_dragging_hub = true;
+            g_hub_pos_custom = true;
+        }
+    }
+
+    if (left_released) {
+        if (g_resizing_hub) {
+            g_resizing_hub = false;
+            hostSetHubSize(is_drawer ? g_drawer_w : g_hub_w,
+                           is_drawer ? g_drawer_h : g_hub_h);
+        }
+        g_dragging_hub = false;
+    }
+
+    if (g_dragging_hub && mouse_left) {
+        g_hub_pos_x += m.delta_x;
+        g_hub_pos_y += m.delta_y;
+    } else if (g_resizing_hub && mouse_left) {
+        int& target_w = is_drawer ? g_drawer_w : g_hub_w;
+        int& target_h = is_drawer ? g_drawer_h : g_hub_h;
+        target_w = std::clamp(target_w + m.delta_x, min_w, max_w);
+        target_h = std::clamp(target_h + m.delta_y, min_h, max_h);
+        auto next_sz = computeClampedSize();
+        render_w = next_sz.first;
+        render_h = next_sz.second;
+        g_mouse_x = static_cast<float>(render_w) - 8.0f;
+        g_mouse_y = static_cast<float>(render_h) - 8.0f;
+    } else if (g_mouse_visible) {
+        g_mouse_x = std::clamp(g_mouse_x + dx, 0.0f, static_cast<float>(render_w - 1));
+        g_mouse_y = std::clamp(g_mouse_y + dy, 0.0f, static_cast<float>(render_h - 1));
+    }
+
+    if (tex_w > 0 && tex_h > 0) {
+        g_hub_pos_x = std::clamp(g_hub_pos_x, 0, std::max(0, tex_w - render_w));
+        g_hub_pos_y = std::clamp(g_hub_pos_y, 0, std::max(0, tex_h - render_h));
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(render_w), static_cast<float>(render_h));
     io.DeltaTime   = g_last_dt;
+
+    if (g_mouse_visible && !g_dragging_hub && !g_resizing_hub) {
+        io.AddMousePosEvent(g_mouse_x, g_mouse_y);
+        io.AddMouseButtonEvent(0, mouse_left);
+        io.AddMouseButtonEvent(1, mouse_right);
+        io.AddMouseButtonEvent(2, mouse_middle);
+        if (m.wheel_y != 0)
+            io.AddMouseWheelEvent(0.0f, static_cast<float>(m.wheel_y) * 0.25f);
+        if (!is_drawer && left_pressed && g_mouse_y >= title_h) {
+            const float sb_w = std::min(178.0f * ui_scale, static_cast<float>(render_w) * 0.36f);
+            g_focus_body = (g_mouse_x > sb_w + 14.0f);
+        }
+    } else {
+        io.AddMouseButtonEvent(0, false);
+        io.AddMouseButtonEvent(1, false);
+        io.AddMouseButtonEvent(2, false);
+    }
 
     // Explicit 2-pane focus crossing for CET 2-Pane Hub:
     //   - Sidebar + D-Pad Right -> jump focus directly INTO the active tab body.
@@ -1683,6 +1828,38 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
             s.desc.on_draw_window(&g_api, s.desc.user_data);
     }
 
+    // Draw bottom-right resize grip + crisp Switch 2 mouse arrow cursor on foreground layer.
+    {
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        const bool grip_hot = g_resizing_hub ||
+                              (g_mouse_visible &&
+                               g_mouse_x >= static_cast<float>(render_w) - grip_sz &&
+                               g_mouse_y >= static_cast<float>(render_h) - grip_sz);
+        const ImU32 grip_col = grip_hot ? IM_COL32(64, 224, 136, 255) : IM_COL32(120, 140, 175, 180);
+        const float rw_f = static_cast<float>(render_w);
+        const float rh_f = static_cast<float>(render_h);
+        for (int g = 0; g < 3; ++g) {
+            const float d = (5.0f + static_cast<float>(g) * 5.0f) * ui_scale;
+            fg->AddLine(ImVec2(rw_f - d, rh_f - 2.0f), ImVec2(rw_f - 2.0f, rh_f - d), grip_col, 1.5f);
+        }
+
+        if (g_mouse_visible) {
+            const float s = ui_scale;
+            const ImVec2 p0(g_mouse_x, g_mouse_y);
+            const ImVec2 p1(g_mouse_x, g_mouse_y + 18.0f * s);
+            const ImVec2 p2(g_mouse_x + 5.5f * s, g_mouse_y + 13.5f * s);
+            const ImVec2 p3(g_mouse_x + 13.0f * s, g_mouse_y + 13.0f * s);
+            const ImVec2 o1(g_mouse_x - 1.0f, g_mouse_y - 1.0f);
+            const ImVec2 o2(g_mouse_x - 1.0f, g_mouse_y + 20.0f * s);
+            const ImVec2 o3(g_mouse_x + 6.0f * s, g_mouse_y + 15.0f * s);
+            const ImVec2 o4(g_mouse_x + 15.0f * s, g_mouse_y + 14.0f * s);
+            fg->AddTriangleFilled(o1, o2, o3, IM_COL32(10, 12, 16, 255));
+            fg->AddTriangleFilled(o1, o3, o4, IM_COL32(10, 12, 16, 255));
+            fg->AddTriangleFilled(p0, p1, p2, IM_COL32(250, 252, 255, 255));
+            fg->AddTriangleFilled(p0, p2, p3, IM_COL32(250, 252, 255, 255));
+        }
+    }
+
     // Track whether ImGui has an active widget (slider/input) or open popup (combo)
     // so pressing B cancels the widget instead of closing the whole overlay.
     g_imgui_wants_b = ImGui::IsAnyItemActive() ||
@@ -1703,6 +1880,8 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h, bool* out_left_anch
     if (out_w)           *out_w           = render_w;
     if (out_h)           *out_h           = render_h;
     if (out_left_anchor) *out_left_anchor = is_drawer;
+    if (out_pos_x)       *out_pos_x       = g_hub_pos_x;
+    if (out_pos_y)       *out_pos_y       = g_hub_pos_y;
     return true;
 }
 

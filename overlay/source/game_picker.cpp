@@ -242,7 +242,8 @@ bool GamePicker::toggle(size_t index) {
     return false;
 }
 
-void GamePicker::renderUi(float x, float y, float w, float h, bool focused) const {
+int GamePicker::renderUi(float x, float y, float w, float h, bool focused) const {
+    int clicked = -1;
     ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
@@ -272,12 +273,14 @@ void GamePicker::renderUi(float x, float y, float w, float h, bool focused) cons
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.18f, 0.90f, 0.48f, 1.0f));
 
                     char line[160];
-                    std::snprintf(line, sizeof(line), "%s [%s]  %s  (%016llx)",
+                    std::snprintf(line, sizeof(line), "%s [%s]  %s  (%016llx)##game_%zu",
                                   is_sel ? ">" : " ",
                                   e.enabled ? "ON " : "OFF",
                                   e.name,
-                                  static_cast<unsigned long long>(e.program_id));
-                    ImGui::Selectable(line, is_sel);
+                                  static_cast<unsigned long long>(e.program_id),
+                                  i);
+                    if (ImGui::Selectable(line, is_sel))
+                        clicked = static_cast<int>(i);
                     if (is_sel) {
                         ImGui::SetScrollHereY(0.5f);
                         ImGui::PopStyleColor();
@@ -288,6 +291,7 @@ void GamePicker::renderUi(float x, float y, float w, float h, bool focused) cons
         }
     }
     ImGui::End();
+    return clicked;
 }
 
 } // namespace mangohud

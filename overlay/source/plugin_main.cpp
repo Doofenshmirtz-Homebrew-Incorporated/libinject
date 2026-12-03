@@ -11,6 +11,9 @@
 #include <kaihen/plugin.h>
 #include "kaihen_plugin_settings_compat.h"
 #include <switch.h>
+#if defined(__SWITCH2__)
+#include <switch2/services/nmouse.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +44,9 @@ struct PluginContext {
     FsFileSystem sd{};
     bool sd_ok = false;
     bool hid_ok = false;
+    bool nmouse_ok = false;
+    uint64_t last_nmouse_seq = 0;
+    uint64_t last_usb_mouse_seq = 0;
 
     mangohud::FrametimeTracker tracker;
     MangoHudFrameSample latest_frame{};
@@ -64,6 +70,11 @@ char g_cfg_outbuf[1280];
 char g_ini_inbuf[8192];
 char g_ini_outbuf[8448];
 char g_fs_path[FS_MAX_PATH];
+#if defined(__SWITCH2__)
+alignas(0x1000) uint8_t g_nmouse_tmem[HID_NMOUSE_TRANSFER_MEMORY_SIZE];
+HidNmouseStateWithDelta g_nmouse_samples[16];
+#endif
+HidMouseState g_usb_mouse_samples[16];
 
 const char* setFsPath(const char* src) {
     std::memset(g_fs_path, 0, sizeof(g_fs_path));
@@ -500,7 +511,8 @@ bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
     return R_SUCCEEDED(wrc);
 }
 
-bool initPluginHid() {
+bool initPluginHid(bool* out_nmouse_ok) {
+    if (out_nmouse_ok) *out_nmouse_ok = false;
     if (R_FAILED(hidInitialize()))
         return false;
     constexpr u32 kNativeNpadRevision = 5;
@@ -516,7 +528,82 @@ bool initPluginHid() {
         hidExit();
         return false;
     }
+    hidInitializeMouse();
+#if defined(__SWITCH2__)
+    if (R_SUCCEEDED(hidInitializeNmouse(g_nmouse_tmem, sizeof(g_nmouse_tmem),
+                                        1920, 1080, HidNmousePointerType_Default))) {
+        hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft |
+                                      HidNmouseType_JoyRight |
+                                      HidNmouseType_StandardMouse);
+        if (out_nmouse_ok) *out_nmouse_ok = true;
+    }
+#endif
     return true;
+}
+
+__attribute__((noinline))
+void pollPluginMouse(PluginContext* ctx, MangoHudMouseState* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->range_w = 1920;
+    out->range_h = 1080;
+    if (!ctx || !ctx->hid_ok)
+        return;
+
+#if defined(__SWITCH2__)
+    if (ctx->nmouse_ok) {
+        HidNmouseHandle h{};
+        if (R_SUCCEEDED(hidGetMergedNmouseHandle(&h))) {
+            size_t n = 0;
+            if (R_SUCCEEDED(hidGetNmouseStatesWithDelta(h, g_nmouse_samples, 16, &n)) && n > 0) {
+                const HidNmouseStateWithDelta& newest = g_nmouse_samples[0];
+                int32_t dx = 0, dy = 0, wy = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (g_nmouse_samples[i].sampling_number <= ctx->last_nmouse_seq)
+                        break;
+                    dx += g_nmouse_samples[i].delta_x;
+                    dy += g_nmouse_samples[i].delta_y;
+                    wy += g_nmouse_samples[i].wheel_delta_y;
+                }
+                if (newest.sampling_number > ctx->last_nmouse_seq)
+                    ctx->last_nmouse_seq = newest.sampling_number;
+                out->x       = newest.x;
+                out->y       = newest.y;
+                out->delta_x = dx;
+                out->delta_y = dy;
+                out->wheel_y = wy;
+                out->buttons = newest.buttons;
+                out->range_w = static_cast<uint16_t>(newest.width > 0 ? newest.width : 1920);
+                out->range_h = static_cast<uint16_t>(newest.height > 0 ? newest.height : 1080);
+                out->active  = 1;
+                return;
+            }
+        }
+    }
+#endif
+
+    const size_t mn = hidGetMouseStates(g_usb_mouse_samples, 16);
+    if (mn > 0 && (g_usb_mouse_samples[0].attributes & HidMouseAttribute_IsConnected)) {
+        const HidMouseState& newest = g_usb_mouse_samples[0];
+        int32_t dx = 0, dy = 0, wy = 0;
+        for (size_t i = 0; i < mn; ++i) {
+            if (g_usb_mouse_samples[i].sampling_number <= ctx->last_usb_mouse_seq)
+                break;
+            dx += g_usb_mouse_samples[i].delta_x;
+            dy += g_usb_mouse_samples[i].delta_y;
+            wy += g_usb_mouse_samples[i].wheel_delta_y;
+        }
+        if (newest.sampling_number > ctx->last_usb_mouse_seq)
+            ctx->last_usb_mouse_seq = newest.sampling_number;
+        out->x       = newest.x;
+        out->y       = newest.y;
+        out->delta_x = dx;
+        out->delta_y = dy;
+        out->wheel_y = wy;
+        out->buttons = newest.buttons;
+        out->range_w = 1280;
+        out->range_h = 720;
+        out->active  = 1;
+    }
 }
 
 uint64_t pollPluginButtons(bool hid_ok) {
@@ -686,6 +773,16 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
     }
 
+    case MangoHudCmd_GetMouse: {
+        MangoHudMouseState m{};
+        mutexLock(&ctx->lock);
+        pollPluginMouse(ctx, &m);
+        mutexUnlock(&ctx->lock);
+        std::memcpy(output, &m, sizeof(m));
+        *output_size = sizeof(m);
+        return 0;
+    }
+
     default:
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
@@ -731,17 +828,18 @@ int main(void) {
     if (R_SUCCEEDED(fsInitialize()) && R_SUCCEEDED(fsOpenSdCardFileSystem(&ctx.sd)))
         ctx.sd_ok = true;
 
-    ctx.hid_ok = initPluginHid();
+    ctx.hid_ok = initPluginHid(&ctx.nmouse_ok);
     loadConfig(&ctx);
 
     {
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "=== mangohud.nso started: enabled=%u telemetry=%u logging=%u vi_overlay=%u ===\n",
+                      "=== libinject-plugin.nso started: enabled=%u telemetry=%u logging=%u vi=%u nmouse=%u ===\n",
                       static_cast<unsigned>(ctx.settings[Set_Enabled].value),
                       static_cast<unsigned>(ctx.settings[Set_Telemetry].value),
                       static_cast<unsigned>(ctx.settings[Set_Logging].value),
-                      static_cast<unsigned>(ctx.settings[Set_ViOverlay].value));
+                      static_cast<unsigned>(ctx.settings[Set_ViOverlay].value),
+                      ctx.nmouse_ok ? 1u : 0u);
         logPlugin(&ctx, line);
     }
 

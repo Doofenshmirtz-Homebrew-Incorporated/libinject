@@ -47,8 +47,11 @@ uint32_t mangohudClientLog(const char* text);
 /// Fetches the latest MangoHudTelemetry snapshot from mangohud.nso.
 uint32_t mangohudClientGetTelemetry(MangoHudTelemetry* out);
 
-/// Reads the current combined controller button bitmask from mangohud.nso.
+/// Reads the current combined controller button bitmask from libinject-plugin.nso.
 uint32_t mangohudClientGetButtons(uint64_t* out_buttons);
+
+/// Reads Switch 2 Joy-Con 2 (nmouse) / USB mouse state from libinject-plugin.nso.
+uint32_t mangohudClientGetMouse(MangoHudMouseState* out_mouse);
 
 /// Reads/writes a persisted integer config key in sdmc:/kaihen/config/<mod_id>.ini.
 bool mangohudClientCfgGetInt(const char* mod_id, const char* key, int32_t default_val, int32_t* out_val);

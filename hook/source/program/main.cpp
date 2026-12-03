@@ -161,16 +161,22 @@ uint8_t hookedNvnQueueInitialize(void* queue, const void* builder) {
 void hookedNvnQueuePresentTexture(void* queue, void* window, int texture_index) {
     const uint32_t dt_us = onPresent(MangoHudApi_Nvn1);
 
-    // Combine standalone in-game HID capture with optional plugin HID polling.
+    // Combine standalone in-game HID capture with optional plugin HID + Switch 2 mouse polling.
     uint64_t buttons = g_hid_buttons_accum.exchange(0, std::memory_order_relaxed);
+    MangoHudMouseState mouse{};
+    bool has_mouse = false;
     if (g_connected) {
         uint64_t plugin_btns = 0;
         if (mangohudClientGetButtons(&plugin_btns) == 0)
             buttons |= plugin_btns;
+        if (mangohud::nvnHudMenuIsOpen() && mangohudClientGetMouse(&mouse) == 0 && mouse.active)
+            has_mouse = true;
     }
 
     mangohud::nvnHudRender(queue, window, texture_index, dt_us, g_telemetry,
-                           g_mem_used, g_mem_total, buttons, &g_last_width, &g_last_height);
+                           g_mem_used, g_mem_total, buttons,
+                           has_mouse ? &mouse : nullptr,
+                           &g_last_width, &g_last_height);
     if (g_orig_nvn_present)
         g_orig_nvn_present(queue, window, texture_index);
 }

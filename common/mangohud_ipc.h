@@ -21,6 +21,7 @@ typedef enum MangoHudCmd {
     MangoHudCmd_CfgSetInt           = 7,
     MangoHudCmd_LayeredFsGetModules = 8,
     MangoHudCmd_LayeredFsSetModules = 9,
+    MangoHudCmd_GetMouse            = 10,
 } MangoHudCmd;
 
 #define MANGOHUD_LFS_MOD_ATTACH    (1u << 0) ///< [modules] attach in kaihen.ini
@@ -83,12 +84,28 @@ typedef struct MangoHudTelemetry {
 #define MANGOHUD_TEMP_NA            ((int32_t)0x80000000u)
 #define MANGOHUD_U16_NA             ((uint16_t)0xFFFFu)
 
+/// Switch 2 Joy-Con 2 (nmouse) / USB mouse pointer snapshot from libinject-plugin.nso.
+typedef struct MangoHudMouseState {
+    int32_t  x;        ///< Pointer X in [0, range_w)
+    int32_t  y;        ///< Pointer Y in [0, range_h)
+    int32_t  delta_x;  ///< Accumulated X movement since previous GetMouse
+    int32_t  delta_y;  ///< Accumulated Y movement since previous GetMouse
+    int32_t  wheel_y;  ///< Accumulated vertical scroll since previous GetMouse
+    uint32_t buttons;  ///< HidMouseButton bitmask (bit0=Left, bit1=Right, bit2=Middle)
+    uint16_t range_w;  ///< Pointer range width (e.g. 1920)
+    uint16_t range_h;  ///< Pointer range height (e.g. 1080)
+    uint8_t  active;   ///< 1 if an nmouse or USB mouse device is connected/active
+    uint8_t  reserved[3];
+} MangoHudMouseState;
+
 #ifdef __cplusplus
 static_assert(sizeof(MangoHudFrameSample) == 44 + 4, "MangoHudFrameSample layout");
 static_assert(sizeof(MangoHudTelemetry) == 40, "MangoHudTelemetry layout");
+static_assert(sizeof(MangoHudMouseState) == 32, "MangoHudMouseState layout");
 #else
 _Static_assert(sizeof(MangoHudFrameSample) == 48, "MangoHudFrameSample layout");
 _Static_assert(sizeof(MangoHudTelemetry) == 40, "MangoHudTelemetry layout");
+_Static_assert(sizeof(MangoHudMouseState) == 32, "MangoHudMouseState layout");
 #endif
 
 #ifdef __cplusplus

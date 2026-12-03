@@ -289,6 +289,45 @@ int main() {
     assert(ig->NavWindow && std::strstr(ig->NavWindow->Name, "EntriesSidebar") != nullptr);
     assert(ig->NavId != 0);
 
+    // Test Switch 2 mouse support: move cursor, drag title bar to reposition, drag bottom-right corner to resize!
+    {
+        int px0 = 0, py0 = 0, pw0 = 0, ph0 = 0;
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, nullptr, &px0, &py0));
+        // Move cursor to title bar (starts at center pw0/2, ph0/2 -> move up to y ~ 10)
+        ounce_overlay::HostMouseInput hm{};
+        hm.active = true;
+        hm.delta_x = 0;
+        hm.delta_y = -(ph0 / 2) + 10;
+        ounce_overlay::hostSetMouseInput(hm);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw0, &ph0, nullptr, &px0, &py0));
+        // Press & drag title bar (+120, +80)
+        hm.delta_x = 120;
+        hm.delta_y = 80;
+        hm.buttons = 1;
+        ounce_overlay::hostSetMouseInput(hm);
+        int px1 = 0, py1 = 0, pw1 = 0, ph1 = 0;
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, nullptr, &px1, &py1));
+        assert(px1 == px0 + 120 && py1 == py0 + 80);
+        // Release title bar, move to bottom-right grip, drag-resize (+100, +60)
+        hm.delta_x = pw1;
+        hm.delta_y = ph1;
+        hm.buttons = 0;
+        ounce_overlay::hostSetMouseInput(hm);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw1, &ph1, nullptr, &px1, &py1));
+        hm.delta_x = 100;
+        hm.delta_y = 60;
+        hm.buttons = 1;
+        ounce_overlay::hostSetMouseInput(hm);
+        int pw2 = 0, ph2 = 0;
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data(), &pw2, &ph2));
+        assert(pw2 == pw1 + 100 && ph2 == ph1 + 60);
+        // Release mouse button
+        hm.delta_x = 0; hm.delta_y = 0; hm.buttons = 0;
+        ounce_overlay::hostSetMouseInput(hm);
+        assert(ounce_overlay::hostRenderHub(hub_rgb.data()));
+        ounce_overlay::hostApplySizePreset(0);
+    }
+
     // Test resizable ImGui presets (Large / XL), custom size + UI scale, and 720p auto-clamping!
     ounce_overlay::hostApplySizePreset(3); // XL: 1240x880 @ 175%
     int rw = 0, rh = 0;

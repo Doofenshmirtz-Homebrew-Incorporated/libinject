@@ -45,6 +45,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                   uint32_t dt_us, const MangoHudTelemetry& tel,
                   uint64_t mem_used_bytes, uint64_t mem_total_bytes,
                   uint64_t buttons,
+                  const MangoHudMouseState* mouse,
                   uint16_t* out_width, uint16_t* out_height);
 
 } // namespace mangohud

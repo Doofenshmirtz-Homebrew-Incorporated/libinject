@@ -88,13 +88,27 @@ bool hostIsOverlayOpen();
 /// Sets overlay open/closed state, firing on_overlay_open/close on all entries.
 void hostSetOverlayOpen(bool open);
 
+/// Switch 2 Joy-Con 2 (nmouse) / USB mouse input passed per frame while overlay is open.
+struct HostMouseInput {
+    int32_t  delta_x = 0;
+    int32_t  delta_y = 0;
+    int32_t  wheel_y = 0;
+    uint32_t buttons = 0; ///< bit0=Left, bit1=Right, bit2=Middle
+    bool     active  = false;
+};
+
+/// Feeds relative Switch 2 mouse / Joy-Con 2 pointer input into the overlay host.
+void hostSetMouseInput(const HostMouseInput& mouse);
+
 /// Renders the active Hub (CET 2-Pane or Tesla Left-Drawer) into out_rgb.
 /// Returns true if pixels were rendered (false if overlay closed).
-/// Optional out_w/out_h/out_left_anchor report rendered panel size and placement.
+/// Optional out_w/out_h/out_left_anchor/out_pos_x/out_pos_y report rendered size & screen placement.
 bool hostRenderHub(uint8_t* out_rgb,
                    int* out_w = nullptr,
                    int* out_h = nullptr,
-                   bool* out_left_anchor = nullptr);
+                   bool* out_left_anchor = nullptr,
+                   int* out_pos_x = nullptr,
+                   int* out_pos_y = nullptr);
 
 /// Configurable open/close hotkey combo (persisted in overlay.key_combo).
 uint64_t hostGetToggleCombo();

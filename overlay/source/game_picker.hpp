@@ -31,7 +31,8 @@ public:
     const char* statusLine() const { return m_status; }
 
     /// Draws the Dear ImGui game picker panel inside the given rect.
-    void renderUi(float x, float y, float w, float h, bool focused) const;
+    /// Returns clicked row index (>= 0) on mouse click, else -1.
+    int renderUi(float x, float y, float w, float h, bool focused) const;
 
 private:
     GameEntry m_entries[kMaxGames] = {};

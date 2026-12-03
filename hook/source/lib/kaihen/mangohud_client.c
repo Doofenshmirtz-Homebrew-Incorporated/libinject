@@ -130,6 +130,15 @@ uint32_t mangohudClientGetButtons(uint64_t* out_buttons) {
     return serviceDispatchOut(&s_Plugin, MangoHudCmd_GetButtons, *out_buttons);
 }
 
+uint32_t mangohudClientGetMouse(MangoHudMouseState* out_mouse) {
+    if (!out_mouse)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    memset(out_mouse, 0, sizeof(*out_mouse));
+    if (!serviceIsActive(&s_Plugin))
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    return serviceDispatchOut(&s_Plugin, MangoHudCmd_GetMouse, *out_mouse);
+}
+
 bool mangohudClientCfgGetInt(const char* mod_id, const char* key, int32_t default_val, int32_t* out_val) {
     if (out_val)
         *out_val = default_val;

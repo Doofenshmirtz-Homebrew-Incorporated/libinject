@@ -16,6 +16,9 @@
 #include <kaihen/plugin.h>
 #include "kaihen_plugin_settings_compat.h"
 #include <switch.h>
+#if defined(__SWITCH2__)
+#include <switch2/services/nmouse.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -365,7 +368,8 @@ struct OverlayModulesPanel {
         }
     }
 
-    void renderUi(float x, float y, float w, float h, bool focused) const {
+    int renderUi(float x, float y, float w, float h, bool focused) const {
+        int clicked = -1;
         ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
@@ -384,7 +388,7 @@ struct OverlayModulesPanel {
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.30f, 1.0f),
                                    "No overlay .nso modules found yet.");
-                ImGui::TextWrapped("Drop any libinject overlay .nso (such as mangohud.nso) "
+                ImGui::TextWrapped("Drop any libinject overlay .nso (such as mangohud-overlay.nso) "
                                    "into sdmc:/kaihen/modules/ and press Y to refresh.");
                 ImGui::Spacing();
                 ImGui::TextDisabled("libinject works on its own even with 0 overlays: press "
@@ -402,12 +406,13 @@ struct OverlayModulesPanel {
 
                     char line[160];
                     const float kib = static_cast<float>(it.size_bytes) / 1024.0f;
-                    std::snprintf(line, sizeof(line), "%s [%-8s]  %-24s  (%.1f KiB)",
+                    std::snprintf(line, sizeof(line), "%s [%-8s]  %-24s  (%.1f KiB)##ov_%d",
                                   is_sel ? ">" : " ",
                                   it.enabled ? "ENABLED" : "DISABLED",
                                   it.display_name,
-                                  kib);
-                    ImGui::Selectable(line, is_sel);
+                                  kib, i);
+                    if (ImGui::Selectable(line, is_sel))
+                        clicked = i;
                     if (is_sel) ImGui::SetScrollHereY(0.5f);
                     ImGui::PopStyleColor();
                 }
@@ -415,6 +420,7 @@ struct OverlayModulesPanel {
             }
         }
         ImGui::End();
+        return clicked;
     }
 };
 
@@ -516,7 +522,8 @@ struct RuntimeSettingsPanel {
         selected = (selected + count + delta) % count;
     }
 
-    void renderUi(float x, float y, float w, float h, bool focused) const {
+    int renderUi(float x, float y, float w, float h, bool focused) const {
+        int clicked = -1;
         ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(focused ? 0.92f : 0.72f);
@@ -537,17 +544,25 @@ struct RuntimeSettingsPanel {
                 const bool is_sel = focused && (i == selected);
                 if (is_sel)
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.35f, 0.95f, 0.95f, 1.0f));
-                ImGui::Text("%s %-28s [%s]",
-                            is_sel ? ">" : " ",
-                            items[i].label,
-                            items[i].value ? "ON " : "OFF");
+                char row[96];
+                std::snprintf(row, sizeof(row), "%s %-28s [%s]##set_%d",
+                              is_sel ? ">" : " ",
+                              items[i].label,
+                              items[i].value ? "ON " : "OFF", i);
+                if (ImGui::Selectable(row, is_sel))
+                    clicked = i;
                 if (is_sel)
                     ImGui::PopStyleColor();
             }
         }
         ImGui::End();
+        return clicked;
     }
 };
+
+#if defined(__SWITCH2__)
+alignas(0x1000) uint8_t g_mgr_nmouse_tmem[HID_NMOUSE_TRANSFER_MEMORY_SIZE];
+#endif
 
 } // namespace
 
@@ -563,6 +578,24 @@ int main(int argc, char* argv[]) {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
+
+    hidInitializeMouse();
+    bool nmouse_ok = false;
+#if defined(__SWITCH2__)
+    if (R_SUCCEEDED(hidInitializeNmouse(g_mgr_nmouse_tmem, sizeof(g_mgr_nmouse_tmem),
+                                        static_cast<s32>(kWidth), static_cast<s32>(kHeight),
+                                        HidNmousePointerType_Default))) {
+        hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft |
+                                      HidNmouseType_JoyRight |
+                                      HidNmouseType_StandardMouse);
+        nmouse_ok = true;
+    }
+#endif
+    bool  mouse_visible = false;
+    float mouse_x = static_cast<float>(kWidth) * 0.5f;
+    float mouse_y = static_cast<float>(kHeight) * 0.5f;
+    u64   last_nmouse_seq = 0;
+    u64   last_usb_seq = 0;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -633,10 +666,77 @@ int main(int argc, char* argv[]) {
         const uint32_t dt_us = static_cast<uint32_t>(((now - prev_ticks) * 1000000ULL) / (freq ? freq : 19200000ULL));
         prev_ticks = now;
 
+        // Poll Switch 2 Joy-Con 2 mouse (nmouse) or USB mouse.
+        uint32_t mouse_btns = 0;
+        float mouse_wheel = 0.0f;
+        bool mouse_active = false;
+#if defined(__SWITCH2__)
+        if (nmouse_ok) {
+            HidNmouseHandle mh{};
+            HidNmouseStateWithDelta mstates[16]{};
+            size_t mn = 0;
+            if (R_SUCCEEDED(hidGetMergedNmouseHandle(&mh)) &&
+                R_SUCCEEDED(hidGetNmouseStatesWithDelta(mh, mstates, 16, &mn)) && mn > 0) {
+                mouse_active = true;
+                int32_t wy = 0;
+                bool moved = false;
+                for (size_t i = 0; i < mn; ++i) {
+                    if (mstates[i].sampling_number <= last_nmouse_seq) break;
+                    if (mstates[i].delta_x != 0 || mstates[i].delta_y != 0) moved = true;
+                    wy += mstates[i].wheel_delta_y;
+                }
+                if (mstates[0].sampling_number > last_nmouse_seq)
+                    last_nmouse_seq = mstates[0].sampling_number;
+                mouse_x = std::clamp(static_cast<float>(mstates[0].x), 0.0f, static_cast<float>(kWidth - 1));
+                mouse_y = std::clamp(static_cast<float>(mstates[0].y), 0.0f, static_cast<float>(kHeight - 1));
+                mouse_btns = mstates[0].buttons;
+                mouse_wheel = static_cast<float>(wy) * 0.25f;
+                if (moved || mouse_btns != 0 || wy != 0)
+                    mouse_visible = true;
+            }
+        }
+#endif
+        if (!mouse_active) {
+            HidMouseState um[16]{};
+            const size_t un = hidGetMouseStates(um, 16);
+            if (un > 0 && (um[0].attributes & HidMouseAttribute_IsConnected)) {
+                mouse_active = true;
+                int32_t wy = 0;
+                bool moved = false;
+                for (size_t i = 0; i < un; ++i) {
+                    if (um[i].sampling_number <= last_usb_seq) break;
+                    if (um[i].delta_x != 0 || um[i].delta_y != 0) moved = true;
+                    wy += um[i].wheel_delta_y;
+                }
+                if (um[0].sampling_number > last_usb_seq)
+                    last_usb_seq = um[0].sampling_number;
+                mouse_x = std::clamp(static_cast<float>(um[0].x), 0.0f, static_cast<float>(kWidth - 1));
+                mouse_y = std::clamp(static_cast<float>(um[0].y), 0.0f, static_cast<float>(kHeight - 1));
+                mouse_btns = um[0].buttons;
+                mouse_wheel = static_cast<float>(wy) * 0.25f;
+                if (moved || mouse_btns != 0 || wy != 0)
+                    mouse_visible = true;
+            }
+        }
+        if (kDown & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left | HidNpadButton_Right))
+            mouse_visible = false;
+
         if (gfx_ok) {
             int slot = -1;
             if (renderer.beginFrame(&slot)) {
                 io.DeltaTime = dt_us > 0 ? static_cast<float>(dt_us) * 1e-6f : (1.0f / 60.0f);
+                if (mouse_visible) {
+                    io.AddMousePosEvent(mouse_x, mouse_y);
+                    io.AddMouseButtonEvent(0, (mouse_btns & HidMouseButton_Left) != 0);
+                    io.AddMouseButtonEvent(1, (mouse_btns & HidMouseButton_Right) != 0);
+                    io.AddMouseButtonEvent(2, (mouse_btns & HidMouseButton_Middle) != 0);
+                    if (mouse_wheel != 0.0f)
+                        io.AddMouseWheelEvent(0.0f, mouse_wheel);
+                } else {
+                    io.AddMouseButtonEvent(0, false);
+                    io.AddMouseButtonEvent(1, false);
+                    io.AddMouseButtonEvent(2, false);
+                }
                 ImGui::NewFrame();
 
                 // Top header bar
@@ -650,8 +750,8 @@ int main(int argc, char* argv[]) {
                 ImGui::Text("Overlays: %d/%d ON   |   LFS Auto-Inject: %s",
                             overlays_panel.enabled_count, overlays_panel.count,
                             (settings_panel.lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) ? "ON" : "OFF");
-                ImGui::SameLine(760.0f);
-                ImGui::TextDisabled("ZL/ZR: Panel   A: Toggle   Y: Refresh   +: Exit");
+                ImGui::SameLine(720.0f);
+                ImGui::TextDisabled("ZL/ZR: Panel   A/Click: Toggle   Y: Refresh   +: Exit");
                 ImGui::End();
 
                 const float top_y = 74.0f;
@@ -660,9 +760,41 @@ int main(int argc, char* argv[]) {
                 const float right_x = 16.0f + left_w + 16.0f;
                 const float right_w = kWidth - right_x - 16.0f;
 
-                overlays_panel.renderUi(16.0f, top_y, left_w, col_h, active_panel == 0);
-                settings_panel.renderUi(right_x, top_y, right_w, 270.0f, active_panel == 1);
-                picker.renderUi(right_x, top_y + 282.0f, right_w, col_h - 282.0f, active_panel == 2);
+                const int clicked_ov = overlays_panel.renderUi(16.0f, top_y, left_w, col_h, active_panel == 0);
+                if (clicked_ov >= 0) {
+                    active_panel = 0;
+                    overlays_panel.selected = clicked_ov;
+                    overlays_panel.toggleSelected();
+                }
+                const int clicked_set = settings_panel.renderUi(right_x, top_y, right_w, 270.0f, active_panel == 1);
+                if (clicked_set >= 0) {
+                    active_panel = 1;
+                    settings_panel.selected = clicked_set;
+                    settings_panel.toggleSelected(&plugin, has_plugin);
+                }
+                const int clicked_game = picker.renderUi(right_x, top_y + 282.0f, right_w, col_h - 282.0f, active_panel == 2);
+                if (clicked_game >= 0) {
+                    active_panel = 2;
+                    picker.toggle(static_cast<size_t>(clicked_game));
+                }
+
+                if (mouse_visible) {
+                    ImDrawList* fg = ImGui::GetForegroundDrawList();
+                    const ImVec2 p0(mouse_x, mouse_y);
+                    const ImVec2 p1(mouse_x, mouse_y + 20.0f);
+                    const ImVec2 p2(mouse_x + 6.0f, mouse_y + 15.0f);
+                    const ImVec2 p3(mouse_x + 14.0f, mouse_y + 15.0f);
+                    fg->AddTriangleFilled(ImVec2(mouse_x - 1.0f, mouse_y - 1.0f),
+                                          ImVec2(mouse_x - 1.0f, mouse_y + 22.0f),
+                                          ImVec2(mouse_x + 6.5f, mouse_y + 16.5f),
+                                          IM_COL32(10, 12, 16, 255));
+                    fg->AddTriangleFilled(ImVec2(mouse_x - 1.0f, mouse_y - 1.0f),
+                                          ImVec2(mouse_x + 6.5f, mouse_y + 16.5f),
+                                          ImVec2(mouse_x + 16.0f, mouse_y + 16.0f),
+                                          IM_COL32(10, 12, 16, 255));
+                    fg->AddTriangleFilled(p0, p1, p2, IM_COL32(250, 252, 255, 255));
+                    fg->AddTriangleFilled(p0, p2, p3, IM_COL32(250, 252, 255, 255));
+                }
 
                 ImGui::Render();
                 renderer.renderAndPresent(slot, ImGui::GetDrawData());
@@ -671,6 +803,11 @@ int main(int argc, char* argv[]) {
             svcSleepThread(16666667LL);
         }
     }
+
+#if defined(__SWITCH2__)
+    if (nmouse_ok)
+        hidFinalizeNmouse();
+#endif
 
     if (has_plugin)
         serviceClose(&plugin);
