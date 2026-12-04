@@ -528,16 +528,9 @@ bool initPluginHid(bool* out_nmouse_ok) {
         hidExit();
         return false;
     }
-    hidInitializeMouse();
-#if defined(__SWITCH2__)
-    if (R_SUCCEEDED(hidInitializeNmouse(g_nmouse_tmem, sizeof(g_nmouse_tmem),
-                                        1920, 1080, HidNmousePointerType_Default))) {
-        hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft |
-                                      HidNmouseType_JoyRight |
-                                      HidNmouseType_StandardMouse);
-        if (out_nmouse_ok) *out_nmouse_ok = true;
-    }
-#endif
+    // Do not call hidInitializeMouse() or hidInitializeNmouse() from a
+    // background mig-policy plugin (AppletType_None, ARUID 0): registering
+    // nmouse transfer memory collides with system applets (swkbd).
     return true;
 }
 
@@ -546,68 +539,12 @@ void pollPluginMouse(PluginContext* ctx, MangoHudMouseState* out) {
     std::memset(out, 0, sizeof(*out));
     out->range_w = 1920;
     out->range_h = 1080;
-    if (!ctx || !ctx->hid_ok)
-        return;
-
+    (void)ctx;
+    (void)g_usb_mouse_samples;
 #if defined(__SWITCH2__)
-    if (ctx->nmouse_ok) {
-        HidNmouseHandle h{};
-        if (R_SUCCEEDED(hidGetMergedNmouseHandle(&h))) {
-            size_t n = 0;
-            if (R_SUCCEEDED(hidGetNmouseStatesWithDelta(h, g_nmouse_samples, 16, &n)) && n > 0) {
-                const HidNmouseStateWithDelta& newest = g_nmouse_samples[0];
-                int32_t dx = 0, dy = 0, wy = 0;
-                if (ctx->last_nmouse_seq != 0) {
-                    for (size_t i = 0; i < n; ++i) {
-                        if (g_nmouse_samples[i].sampling_number <= ctx->last_nmouse_seq)
-                            break;
-                        dx += g_nmouse_samples[i].delta_x;
-                        dy += g_nmouse_samples[i].delta_y;
-                        wy += g_nmouse_samples[i].wheel_delta_y;
-                    }
-                }
-                if (newest.sampling_number > ctx->last_nmouse_seq)
-                    ctx->last_nmouse_seq = newest.sampling_number;
-                out->x       = newest.x;
-                out->y       = newest.y;
-                out->delta_x = dx;
-                out->delta_y = dy;
-                out->wheel_y = wy;
-                out->buttons = newest.buttons;
-                out->range_w = static_cast<uint16_t>(newest.width > 0 ? newest.width : 1920);
-                out->range_h = static_cast<uint16_t>(newest.height > 0 ? newest.height : 1080);
-                out->active  = 1;
-                return;
-            }
-        }
-    }
+    (void)g_nmouse_tmem;
+    (void)g_nmouse_samples;
 #endif
-
-    const size_t mn = hidGetMouseStates(g_usb_mouse_samples, 16);
-    if (mn > 0 && (g_usb_mouse_samples[0].attributes & HidMouseAttribute_IsConnected)) {
-        const HidMouseState& newest = g_usb_mouse_samples[0];
-        int32_t dx = 0, dy = 0, wy = 0;
-        if (ctx->last_usb_mouse_seq != 0) {
-            for (size_t i = 0; i < mn; ++i) {
-                if (g_usb_mouse_samples[i].sampling_number <= ctx->last_usb_mouse_seq)
-                    break;
-                dx += g_usb_mouse_samples[i].delta_x;
-                dy += g_usb_mouse_samples[i].delta_y;
-                wy += g_usb_mouse_samples[i].wheel_delta_y;
-            }
-        }
-        if (newest.sampling_number > ctx->last_usb_mouse_seq)
-            ctx->last_usb_mouse_seq = newest.sampling_number;
-        out->x       = newest.x;
-        out->y       = newest.y;
-        out->delta_x = dx;
-        out->delta_y = dy;
-        out->wheel_y = wy;
-        out->buttons = newest.buttons;
-        out->range_w = 1280;
-        out->range_h = 720;
-        out->active  = 1;
-    }
 }
 
 uint64_t pollPluginButtons(bool hid_ok) {
