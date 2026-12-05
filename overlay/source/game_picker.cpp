@@ -3,6 +3,7 @@
 
 #include "imgui.h"
 #include <switch.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <cstdio>
 #include <cstring>
@@ -18,14 +19,28 @@ namespace {
 
 constexpr const char* kSourceSubsdkPath = "sdmc:/kaihen/libinject/subsdk9";
 
+// The game loads dst_path as code, so a partial file must never sit there:
+// write "<dst>.tmp" in full, then swap it in.
 bool writeEmbeddedSubsdk(const char* dst_path) {
     const size_t sz = static_cast<size_t>(g_embedded_subsdk9_end - g_embedded_subsdk9);
-    std::FILE* dst = std::fopen(dst_path, "wb");
+    char tmp_path[160];
+    const int len = std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", dst_path);
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(tmp_path))
+        return false;
+    std::FILE* dst = std::fopen(tmp_path, "wb");
     if (!dst)
         return false;
-    const size_t n = std::fwrite(g_embedded_subsdk9, 1, sz, dst);
-    std::fclose(dst);
-    return n == sz;
+    const bool written = std::fwrite(g_embedded_subsdk9, 1, sz, dst) == sz;
+    if (std::fclose(dst) != 0 || !written) {
+        std::remove(tmp_path);
+        return false;
+    }
+    std::remove(dst_path); // rename does not replace an existing file on the SD card
+    if (std::rename(tmp_path, dst_path) != 0) {
+        std::remove(tmp_path);
+        return false;
+    }
+    return true;
 }
 
 bool fileExists(const char* path) {
@@ -48,39 +63,97 @@ uint64_t pairedSwitch2FolderId(uint64_t base_id) {
     return 0;
 }
 
-void makeTargetPaths(uint64_t program_id, char* dir_contents, size_t c_sz,
+void makeTargetPaths(uint64_t program_id, bool is_backup,
+                     char* dir_root, size_t r_sz,
                      char* dir_title, size_t t_sz,
                      char* dir_exefs, size_t e_sz,
                      char* file_subsdk, size_t f_sz) {
-    std::snprintf(dir_contents, c_sz, "sdmc:/kaihen/contents");
-    std::snprintf(dir_title,    t_sz, "sdmc:/kaihen/contents/%016llx",
-                  static_cast<unsigned long long>(program_id));
-    std::snprintf(dir_exefs,    e_sz, "sdmc:/kaihen/contents/%016llx/exefs",
-                  static_cast<unsigned long long>(program_id));
-    std::snprintf(file_subsdk,  f_sz, "sdmc:/kaihen/contents/%016llx/exefs/subsdk9",
-                  static_cast<unsigned long long>(program_id));
+    const char* root = is_backup ? "sdmc:/kaihen/mods" : "sdmc:/kaihen/contents";
+    std::snprintf(dir_root,    r_sz, "%s", root);
+    std::snprintf(dir_title,   t_sz, "%s/%016llx",
+                  root, static_cast<unsigned long long>(program_id));
+    std::snprintf(dir_exefs,   e_sz, "%s/%016llx/exefs",
+                  root, static_cast<unsigned long long>(program_id));
+    std::snprintf(file_subsdk, f_sz, "%s/%016llx/exefs/subsdk9",
+                  root, static_cast<unsigned long long>(program_id));
 }
 
-bool installSubsdkForId(uint64_t folder_id) {
-    char d_contents[64], d_title[96], d_exefs[112], dst[128];
-    makeTargetPaths(folder_id,
-                    d_contents, sizeof(d_contents),
-                    d_title,    sizeof(d_title),
-                    d_exefs,    sizeof(d_exefs),
-                    dst,        sizeof(dst));
+bool installSubsdkForId(uint64_t folder_id, bool is_backup = false) {
+    char d_root[64], d_title[96], d_exefs[112], dst[128];
+    makeTargetPaths(folder_id, is_backup,
+                    d_root,  sizeof(d_root),
+                    d_title, sizeof(d_title),
+                    d_exefs, sizeof(d_exefs),
+                    dst,     sizeof(dst));
     ensureDir("sdmc:/kaihen");
-    ensureDir(d_contents);
+    ensureDir(d_root);
     ensureDir(d_title);
     ensureDir(d_exefs);
     return writeEmbeddedSubsdk(dst);
 }
 
-bool removeSubsdkForId(uint64_t folder_id) {
+bool removeSubsdkForId(uint64_t folder_id, bool is_backup = false) {
     char d1[64], d2[96], d3[112], dst[128];
-    makeTargetPaths(folder_id, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
+    makeTargetPaths(folder_id, is_backup, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
     if (!fileExists(dst))
         return true;
     return std::remove(dst) == 0;
+}
+
+uint64_t readProgramIdFromNpdm(const char* path) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t hdr[0x80];
+    if (std::fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        std::fclose(f);
+        return 0;
+    }
+    uint32_t magic = 0, aci_off = 0;
+    std::memcpy(&magic, hdr, 4);
+    std::memcpy(&aci_off, hdr + 0x70, 4);
+    if (magic != 0x4154454Du || aci_off < 0x80 || aci_off > 0x10000) {
+        std::fclose(f);
+        return 0;
+    }
+    if (std::fseek(f, static_cast<long>(aci_off), SEEK_SET) != 0) {
+        std::fclose(f);
+        return 0;
+    }
+    uint8_t aci[0x20];
+    if (std::fread(aci, 1, sizeof(aci), f) != sizeof(aci)) {
+        std::fclose(f);
+        return 0;
+    }
+    std::fclose(f);
+    uint32_t aci_magic = 0;
+    uint64_t tid = 0;
+    std::memcpy(&aci_magic, aci, 4);
+    std::memcpy(&tid, aci + 0x10, 8);
+    return (aci_magic == 0x30494341u) ? tid : 0;
+}
+
+bool readNameFromNacp(const char* path, char* out, size_t out_sz) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    NacpLanguageEntry lang{};
+    bool found = false;
+    for (int i = 0; i < 16; ++i) {
+        if (std::fread(&lang, 1, sizeof(lang), f) != sizeof(lang))
+            break;
+        if (lang.name[0] != '\0') {
+            // name is a fixed field read from the file and need not end in
+            // NUL; a long name is cut to fit out.
+            if (out_sz == 0) break;
+            size_t n = strnlen(lang.name, sizeof(lang.name));
+            if (n > out_sz - 1) n = out_sz - 1;
+            std::memcpy(out, lang.name, n);
+            out[n] = '\0';
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
 }
 
 bool copyFile(const char* src_path, const char* dst_path) {
@@ -164,19 +237,59 @@ void GamePicker::refresh() {
             }
 
             char d1[64], d2[96], d3[112], dst[128];
-            makeTargetPaths(base_id, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
+            makeTargetPaths(base_id, false, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
             bool enabled = fileExists(dst);
             const uint64_t s2_id = pairedSwitch2FolderId(base_id);
             if (!enabled && s2_id != 0) {
-                makeTargetPaths(s2_id, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
+                makeTargetPaths(s2_id, false, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
                 enabled = fileExists(dst);
             }
             e.enabled = enabled;
+            e.is_backup = false;
             ++m_count;
         }
     }
 
     nsExit();
+
+    // Also scan sdmc:/backups/<game>/game{,/program1}/exefs/main.npdm for nup-loader backups.
+    auto addBackupProg = [&](const char* folder, const char* prog_dir, const char* tag) {
+        if (m_count >= kMaxGames) return;
+        char npdm[384];
+        std::snprintf(npdm, sizeof(npdm), "%s/exefs/main.npdm", prog_dir);
+        const uint64_t tid = readProgramIdFromNpdm(npdm);
+        if (tid == 0) return;
+        for (size_t k = 0; k < m_count; ++k) {
+            if (m_entries[k].is_backup && m_entries[k].program_id == tid)
+                return;
+        }
+        char base_name[72];
+        char nacp[384];
+        std::snprintf(nacp, sizeof(nacp), "%s/control.nacp", prog_dir);
+        if (!readNameFromNacp(nacp, base_name, sizeof(base_name)))
+            std::snprintf(base_name, sizeof(base_name), "%.71s", folder);
+        GameEntry& e = m_entries[m_count];
+        e.program_id = tid;
+        e.is_backup = true;
+        std::snprintf(e.name, sizeof(e.name), "%.75s [%s]", base_name, tag);
+        char d1[64], d2[96], d3[112], dst[128];
+        makeTargetPaths(tid, true, d1, sizeof(d1), d2, sizeof(d2), d3, sizeof(d3), dst, sizeof(dst));
+        e.enabled = fileExists(dst);
+        ++m_count;
+    };
+
+    if (DIR* dir = opendir("sdmc:/backups")) {
+        while (struct dirent* ent = readdir(dir)) {
+            if (ent->d_name[0] == '.') continue;
+            char prog0[320], prog1[340];
+            std::snprintf(prog0, sizeof(prog0), "sdmc:/backups/%s/game", ent->d_name);
+            std::snprintf(prog1, sizeof(prog1), "sdmc:/backups/%s/game/program1", ent->d_name);
+            addBackupProg(ent->d_name, prog0, "Backup");
+            addBackupProg(ent->d_name, prog1, "S2E Backup");
+        }
+        closedir(dir);
+    }
+
     if (m_selected >= m_count)
         m_selected = m_count > 0 ? m_count - 1 : 0;
 
@@ -199,11 +312,11 @@ bool GamePicker::toggle(size_t index) {
         return false;
 
     GameEntry& e = m_entries[index];
-    const uint64_t s2_id = pairedSwitch2FolderId(e.program_id);
+    const uint64_t s2_id = e.is_backup ? 0 : pairedSwitch2FolderId(e.program_id);
 
     if (e.enabled) {
-        const bool ok1 = removeSubsdkForId(e.program_id);
-        const bool ok2 = (s2_id == 0) || removeSubsdkForId(s2_id);
+        const bool ok1 = removeSubsdkForId(e.program_id, e.is_backup);
+        const bool ok2 = (s2_id == 0) || removeSubsdkForId(s2_id, false);
         if (ok1 && ok2) {
             e.enabled = false;
             std::snprintf(m_status, sizeof(m_status),
@@ -216,15 +329,19 @@ bool GamePicker::toggle(size_t index) {
         return false;
     }
 
-    // Always write the embedded subsdk9 bundled inside mangohud-overlay.nro so
-    // an older copy left at sdmc:/kaihen/libinject/subsdk9 can never shadow it.
+    // Always write the embedded subsdk9 bundled inside libinject-manager.nro so
+    // an older copy left on SD can never shadow it.
     (void)kSourceSubsdkPath;
     (void)copyFile;
-    const bool ok1 = installSubsdkForId(e.program_id);
-    const bool ok2 = (s2_id == 0) || installSubsdkForId(s2_id);
+    const bool ok1 = installSubsdkForId(e.program_id, e.is_backup);
+    const bool ok2 = (s2_id == 0) || installSubsdkForId(s2_id, false);
     if (ok1 && ok2) {
         e.enabled = true;
-        if (s2_id != 0) {
+        if (e.is_backup) {
+            std::snprintf(m_status, sizeof(m_status),
+                          "Installed subsdk9 -> /kaihen/mods/%016llx/exefs/subsdk9",
+                          static_cast<unsigned long long>(e.program_id));
+        } else if (s2_id != 0) {
             std::snprintf(m_status, sizeof(m_status),
                           "Installed subsdk9 -> %016llx & %016llx (S1+S2 Edition)",
                           static_cast<unsigned long long>(e.program_id),

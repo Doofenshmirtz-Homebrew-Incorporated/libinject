@@ -45,6 +45,7 @@ constexpr uint32_t kHeight = 720;
 constexpr const char* kModulesDir     = "sdmc:/kaihen/modules";
 constexpr const char* kKaihenIniPath  = "sdmc:/kaihen/config/kaihen.ini";
 constexpr const char* kSubsdkPrimary  = "sdmc:/kaihen/libinject/subsdk9";
+constexpr const char* kSubsdkLegacy   = "sdmc:/kaihen/mangohud/subsdk9";
 
 bool connectPlugin(Service* out_plugin) {
     Service ro{};
@@ -77,7 +78,12 @@ bool writeBytesToFile(const char* path, const uint8_t* data, size_t size) {
     return n == size;
 }
 
-bool syncRuntimeSubsdk9() {
+bool syncRuntimeSubsdk9(bool enabled) {
+    if (!enabled) {
+        std::remove(kSubsdkPrimary);
+        std::remove(kSubsdkLegacy);
+        return true;
+    }
     mkdir("sdmc:/kaihen", 0777);
     mkdir("sdmc:/kaihen/libinject", 0777);
     const size_t sz = static_cast<size_t>(g_embedded_subsdk9_end - g_embedded_subsdk9);
@@ -510,8 +516,12 @@ struct RuntimeSettingsPanel {
             if (ok) {
                 lfs_mask = next_mask;
                 items[selected].value = next_val;
-                std::snprintf(status, sizeof(status), "%s -> %s (reboot to apply)",
-                              items[selected].label, next_val ? "ON" : "OFF");
+                if (bit == MANGOHUD_LFS_MOD_LIBINJECT)
+                    syncRuntimeSubsdk9(next_val != 0);
+                std::snprintf(status, sizeof(status), "%s -> %s (%s)",
+                              items[selected].label, next_val ? "ON" : "OFF",
+                              (bit == MANGOHUD_LFS_MOD_LIBINJECT && !next_val)
+                                  ? "disabled immediately" : "reboot to apply");
             } else {
                 std::snprintf(status, sizeof(status), "Failed to save %s", kKaihenIniPath);
             }
@@ -880,7 +890,6 @@ int main(int argc, char* argv[]) {
     mkdir("sdmc:/kaihen", 0777);
     mkdir("sdmc:/kaihen/config", 0777);
     mkdir("sdmc:/kaihen/logs", 0777);
-    syncRuntimeSubsdk9();
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -926,6 +935,7 @@ int main(int argc, char* argv[]) {
 
     overlays_panel.refresh();
     settings_panel.load(&plugin, has_plugin);
+    syncRuntimeSubsdk9((settings_panel.lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) != 0);
     picker.refresh();
 
     // 0 = Overlays (/kaihen/modules), 1 = LayeredFS/Settings, 2 = Per-Game Hooks
@@ -957,9 +967,9 @@ int main(int argc, char* argv[]) {
         }
 
         if (kDown & HidNpadButton_Y) {
-            syncRuntimeSubsdk9();
             overlays_panel.refresh();
             settings_panel.load(&plugin, has_plugin);
+            syncRuntimeSubsdk9((settings_panel.lfs_mask & MANGOHUD_LFS_MOD_LIBINJECT) != 0);
             picker.refresh();
         }
 

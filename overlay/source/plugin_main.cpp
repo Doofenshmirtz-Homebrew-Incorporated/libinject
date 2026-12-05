@@ -76,11 +76,43 @@ HidNmouseStateWithDelta g_nmouse_samples[16];
 #endif
 HidMouseState g_usb_mouse_samples[16];
 
+char g_fs_tmp_path[FS_MAX_PATH];
+
+// fsp-srv's "path not found" (module 2, description 1).
+constexpr Result kFsResultPathNotFound = 0x202;
+
 const char* setFsPath(const char* src) {
     std::memset(g_fs_path, 0, sizeof(g_fs_path));
     if (src)
         std::strncpy(g_fs_path, src, sizeof(g_fs_path) - 1);
     return g_fs_path;
+}
+
+// Replaces the file at g_fs_path with @p data. The new content is written in
+// full to "<path>.tmp" first and only then swapped in, so a failed or
+// interrupted write never leaves the original truncated or empty.
+bool replaceFile(PluginContext* ctx, const void* data, size_t len) {
+    std::memset(g_fs_tmp_path, 0, sizeof(g_fs_tmp_path));
+    const int n = std::snprintf(g_fs_tmp_path, sizeof(g_fs_tmp_path), "%s.tmp", g_fs_path);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(g_fs_tmp_path))
+        return false;
+    fsFsDeleteFile(&ctx->sd, g_fs_tmp_path);
+    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_tmp_path, static_cast<s64>(len), 0)))
+        return false;
+    FsFile f{};
+    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_tmp_path, FsOpenMode_Write, &f))) {
+        fsFsDeleteFile(&ctx->sd, g_fs_tmp_path);
+        return false;
+    }
+    const Result wrc = fsFileWrite(&f, 0, data, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+    if (R_FAILED(wrc)) {
+        fsFsDeleteFile(&ctx->sd, g_fs_tmp_path);
+        return false;
+    }
+    // RenameFile does not replace an existing file.
+    fsFsDeleteFile(&ctx->sd, g_fs_path);
+    return R_SUCCEEDED(fsFsRenameFile(&ctx->sd, g_fs_tmp_path, g_fs_path));
 }
 
 __attribute__((noinline))
@@ -119,15 +151,7 @@ void saveConfig(PluginContext* ctx) {
     if (n <= 0) return;
 
     setFsPath(kConfigPath);
-    fsFsDeleteFile(&ctx->sd, g_fs_path);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(n), 0)))
-        return;
-
-    FsFile f{};
-    if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &f))) {
-        fsFileWrite(&f, 0, buf, static_cast<size_t>(n), FsWriteOption_Flush);
-        fsFileClose(&f);
-    }
+    replaceFile(ctx, buf, static_cast<size_t>(n));
 }
 
 __attribute__((noinline))
@@ -304,15 +328,7 @@ bool modCfgSetInt(PluginContext* ctx, const char* mod_id, const char* key, int32
             out_len += static_cast<size_t>(w);
     }
 
-    fsFsDeleteFile(&ctx->sd, g_fs_path);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(out_len), 0)))
-        return false;
-    FsFile wf{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &wf)))
-        return false;
-    const Result wrc = fsFileWrite(&wf, 0, g_cfg_outbuf, out_len, FsWriteOption_Flush);
-    fsFileClose(&wf);
-    return R_SUCCEEDED(wrc);
+    return replaceFile(ctx, g_cfg_outbuf, out_len);
 }
 
 constexpr char kKaihenIniPath[] = "/kaihen/config/kaihen.ini";
@@ -382,24 +398,41 @@ bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
     fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen"));
     fsFsCreateDirectory(&ctx->sd, setFsPath("/kaihen/config"));
 
+    // kaihen.ini is HEN's configuration; only [modules] belongs to this
+    // plugin. Rewrite it only from a complete read: a file that cannot be
+    // read, or does not fit the buffer, is left alone.
     size_t in_len = 0;
     {
         FsFile f{};
-        if (R_SUCCEEDED(fsFsOpenFile(&ctx->sd, setFsPath(kKaihenIniPath), FsOpenMode_Read, &f))) {
+        const Result orc = fsFsOpenFile(&ctx->sd, setFsPath(kKaihenIniPath), FsOpenMode_Read, &f);
+        if (R_SUCCEEDED(orc)) {
+            s64 size = 0;
             u64 got = 0;
-            if (R_SUCCEEDED(fsFileRead(&f, 0, g_ini_inbuf, sizeof(g_ini_inbuf) - 1, FsReadOption_None, &got)))
-                in_len = static_cast<size_t>(got);
+            const bool whole =
+                R_SUCCEEDED(fsFileGetSize(&f, &size)) && size >= 0 &&
+                static_cast<u64>(size) < sizeof(g_ini_inbuf) &&
+                R_SUCCEEDED(fsFileRead(&f, 0, g_ini_inbuf, static_cast<u64>(size),
+                                       FsReadOption_None, &got)) &&
+                got == static_cast<u64>(size);
             fsFileClose(&f);
+            if (!whole)
+                return false;
+            in_len = static_cast<size_t>(got);
+        } else if (orc != kFsResultPathNotFound) {
+            return false;
         }
     }
     g_ini_inbuf[in_len] = '\0';
 
     size_t out_len = 0;
+    bool overflow = false;
     auto appendStr = [&](const char* str) {
         size_t n = std::strlen(str);
         if (out_len + n < sizeof(g_ini_outbuf) - 1) {
             std::memcpy(g_ini_outbuf + out_len, str, n);
             out_len += n;
+        } else {
+            overflow = true;
         }
     };
     auto appendModulesKeys = [&](bool wrote_attach, bool wrote_libinject, bool wrote_dropin) {
@@ -499,16 +532,10 @@ bool kaihenIniSetModules(PluginContext* ctx, uint32_t mask) {
         appendModulesKeys(false, false, false);
     }
 
+    if (overflow)
+        return false; // a line would be lost; keep the file as it is
     setFsPath(kKaihenIniPath);
-    fsFsDeleteFile(&ctx->sd, g_fs_path);
-    if (R_FAILED(fsFsCreateFile(&ctx->sd, g_fs_path, static_cast<s64>(out_len), 0)))
-        return false;
-    FsFile wf{};
-    if (R_FAILED(fsFsOpenFile(&ctx->sd, g_fs_path, FsOpenMode_Write, &wf)))
-        return false;
-    const Result wrc = fsFileWrite(&wf, 0, g_ini_outbuf, out_len, FsWriteOption_Flush);
-    fsFileClose(&wf);
-    return R_SUCCEEDED(wrc);
+    return replaceFile(ctx, g_ini_outbuf, out_len);
 }
 
 bool initPluginHid(bool* out_nmouse_ok) {

@@ -8,9 +8,10 @@
 namespace mangohud {
 
 struct GameEntry {
-    uint64_t program_id = 0; // Base program ID (last 12 bits cleared: id & ~0xFFFULL)
+    uint64_t program_id = 0; // Base program ID (installed) or exact program ID (backup)
     char     name[96] = {};
-    bool     enabled = false; // true if sdmc:/kaihen/contents/<id>/exefs/subsdk9 exists
+    bool     enabled = false; // true if subsdk9 is installed for this entry
+    bool     is_backup = false; // true -> sdmc:/kaihen/mods/<tid>/exefs/subsdk9 (nup-loader)
 };
 
 class GamePicker {

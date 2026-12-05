@@ -275,11 +275,20 @@ uint32_t gnuHashStr(const char* s) {
 
 } // namespace
 
-// Walks all MemType_CodeStatic + Perm_Rx regions directly via svcQueryMemory
-// and invokes fn(base, mod0) for every loaded NSO module with a valid MOD0
-// header (including Switch 2's nnSdk and Switch 1 compat modules).
+extern "C" char __module_start;
+
+// Walks all loaded NSO code regions directly via svcQueryMemory (MemType_ModuleCodeStatic
+// when loaded via nup-loader's NRO wrapper, else MemType_CodeStatic) and invokes
+// fn(base, mod0) for every loaded NSO module with a valid MOD0 header.
 template <typename Fn>
 void forEachLoadedModule(Fn&& fn) {
+    MemoryInfo self_mem{};
+    u32 self_pi = 0;
+    const bool is_module_code =
+        R_SUCCEEDED(svcQueryMemory(&self_mem, &self_pi, reinterpret_cast<uintptr_t>(&__module_start))) &&
+        ((self_mem.type & MemState_Type) == MemType_ModuleCodeStatic);
+    const u32 target_type = is_module_code ? MemType_ModuleCodeStatic : MemType_CodeStatic;
+
     MemoryInfo meminfo{};
     u32 pageinfo = 0;
     uintptr_t addr = 0;
@@ -287,8 +296,18 @@ void forEachLoadedModule(Fn&& fn) {
         if (R_FAILED(svcQueryMemory(&meminfo, &pageinfo, addr)))
             break;
         const u32 memtype = meminfo.type & MemState_Type;
-        if (memtype == MemType_CodeStatic && meminfo.perm == Perm_Rx && meminfo.size >= 0x1000) {
-            const uintptr_t base = meminfo.addr;
+        if (memtype == target_type && meminfo.perm == Perm_Rx && meminfo.size >= 0x1000) {
+            uintptr_t base = meminfo.addr;
+            if (is_module_code) {
+                if (meminfo.size < 0x2000 ||
+                    *reinterpret_cast<const uint32_t*>(base + 0x10) != 0x304F524Eu) {
+                    const uintptr_t next = meminfo.addr + meminfo.size;
+                    if (next <= addr) break;
+                    addr = next;
+                    continue;
+                }
+                base += 0x1000;
+            }
             const uint32_t mod0_off = *reinterpret_cast<const uint32_t*>(base + 4);
             if (mod0_off >= 8 && mod0_off < 0x40000000u) {
                 MemoryInfo mod_mem{};

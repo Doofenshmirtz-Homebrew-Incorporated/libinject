@@ -20,11 +20,14 @@ namespace {
 constexpr size_t kArenaBytes = 3584 * 1024;
 alignas(16) uint8_t g_arena[kArenaBytes];
 
-struct BlockHeader {
+// 16-aligned so that the header's size (32) keeps every returned block
+// aligned to alignof(max_align_t), as malloc's are.
+struct alignas(16) BlockHeader {
     size_t       size;
     BlockHeader* next;
     bool         used;
 };
+static_assert(sizeof(BlockHeader) % 16 == 0, "arena blocks must stay 16-aligned");
 
 BlockHeader* g_arena_head = nullptr;
 

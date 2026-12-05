@@ -32,6 +32,16 @@ namespace exl::util {
         auto& moduleInfos = impl::mem_layout::s_ModuleInfos;
         auto& moduleBitset = impl::mem_layout::s_ModuleBitset;
 
+        /* Detect whether we were loaded as an NRO-wrapped NSO (e.g. nup-loader,
+         * MemType_ModuleCodeStatic/Mutable) vs native ExeFS (MemType_CodeStatic/Mutable). */
+        MemoryInfo selfInfo { };
+        u32 selfPageInfo = 0;
+        const bool isModuleCode =
+            R_SUCCEEDED(svcQueryMemory(&selfInfo, &selfPageInfo, reinterpret_cast<uintptr_t>(&__module_start))) &&
+            ((selfInfo.type & MemState_Type) == MemType_ModuleCodeStatic);
+        const u32 targetStaticType  = isModuleCode ? MemType_ModuleCodeStatic  : MemType_CodeStatic;
+        const u32 targetMutableType = isModuleCode ? MemType_ModuleCodeMutable : MemType_CodeMutable;
+
         enum class State {
             LookingForCodeStatic,
             ExpectingRodata,
@@ -64,20 +74,49 @@ namespace exl::util {
 
             switch (state) {
                 case State::LookingForCodeStatic: {
-                    if(memtype != MemType_CodeStatic || meminfo.perm != Perm_Rx) {
+                    if(memtype != targetStaticType || meminfo.perm != Perm_Rx) {
                         /* No module here, keep going... */
                         continue;
                     }
 
+                    uintptr_t textStart = meminfo.addr;
+                    size_t    textSize  = meminfo.size;
+                    if (isModuleCode) {
+                        /* nup-loader wraps each NSO in a 0x1000-byte NRO0 page; skip non-NSO NROs (e.g. nup-loader itself). */
+                        if (textSize < 0x2000 || *reinterpret_cast<const uint32_t*>(textStart + 0x10) != 0x304F524Eu) {
+                            continue;
+                        }
+                        const uintptr_t nsoStart = textStart + 0x1000;
+                        const uint32_t mod0Off = *reinterpret_cast<const uint32_t*>(nsoStart + 4);
+                        if (mod0Off < 8 || mod0Off >= 0x40000000u) {
+                            continue;
+                        }
+                        MemoryInfo modMem { };
+                        u32 modPi = 0;
+                        const uintptr_t modAddr = nsoStart + mod0Off;
+                        if (R_FAILED(svcQueryMemory(&modMem, &modPi, modAddr)) ||
+                            !(modMem.perm & Perm_R) ||
+                            modAddr + sizeof(Mod0) > modMem.addr + modMem.size) {
+                            continue;
+                        }
+                        const auto* m0 = reinterpret_cast<const Mod0*>(modAddr);
+                        if (m0->m_Magic[0] != 'M' || m0->m_Magic[1] != 'O' ||
+                            m0->m_Magic[2] != 'D' || m0->m_Magic[3] != '0') {
+                            continue;
+                        }
+                        textStart = nsoStart;
+                        textSize -= 0x1000;
+                    }
+
                     /* Store text/total info and move to next state. */
-                    curModInfo.m_Total.m_Start = meminfo.addr;
-                    curModInfo.m_Text.m_Start = meminfo.addr;
-                    curModInfo.m_Text.m_Size = meminfo.size;
+                    curModInfo.m_Total.m_Start = textStart;
+                    curModInfo.m_Text.m_Start = textStart;
+                    curModInfo.m_Text.m_Size = textSize;
                     state =  State::ExpectingRodata;
                     break;
                 }
                 case State::ExpectingRodata: {
-                    if(memtype != MemType_CodeStatic || meminfo.perm != Perm_R) {
+                    if(memtype != targetStaticType || meminfo.perm != Perm_R) {
                         /* Not a proper module, reset. */
                         reset();
                         continue;
@@ -90,7 +129,7 @@ namespace exl::util {
                     break;
                 }
                 case State::ExpectingData: {
-                    if(memtype != MemType_CodeMutable || meminfo.perm != Perm_Rw) {
+                    if(memtype != targetMutableType || meminfo.perm != Perm_Rw) {
                         /* Not a proper module, reset. */
                         reset();
                         continue;
