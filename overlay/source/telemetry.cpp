@@ -12,6 +12,44 @@ ClkrstSession g_cpu_clk{};
 ClkrstSession g_gpu_clk{};
 ClkrstSession g_emc_clk{};
 FanController g_fan_ctrl{};
+Service        g_nvdrv_srv{};
+TransferMemory g_nvdrv_tmem{};
+bool           g_nvdrv_tmem_ok = false;
+
+Result nvdrvLegacyOpen(const char* path, s32* out_fd) {
+    struct { s32 fd; s32 err; } out = { -1, -1 };
+    const Result rc = serviceDispatchOut(&g_nvdrv_srv, 0, out,
+        .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
+        .buffers      = { { path, std::strlen(path) } },
+    );
+    if (R_FAILED(rc)) return rc;
+    if (out.err != 0 || out.fd < 0)
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    *out_fd = out.fd;
+    return 0;
+}
+
+Result nvdrvLegacyIoctlOut(s32 fd, u32 request, void* out_buf, size_t out_sz) {
+    const struct { s32 fd; u32 request; } in = { fd, request };
+    s32 nv_err = -1;
+    const Result rc = serviceDispatchInOut(&g_nvdrv_srv, 1, in, nv_err,
+        .buffer_attrs = {
+            SfBufferAttr_In  | SfBufferAttr_HipcAutoSelect,
+            SfBufferAttr_Out | SfBufferAttr_HipcAutoSelect,
+        },
+        .buffers = {
+            { out_buf, out_sz },
+            { out_buf, out_sz },
+        },
+    );
+    if (R_FAILED(rc)) return rc;
+    return (nv_err == 0) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+}
+
+void nvdrvLegacyClose(s32 fd) {
+    s32 nv_err = 0;
+    serviceDispatchInOut(&g_nvdrv_srv, 2, fd, nv_err);
+}
 
 } // namespace
 
@@ -32,8 +70,37 @@ void TelemetrySampler::initialize() {
     }
     if (R_SUCCEEDED(psmInitialize()))
         m_has_psm = true;
-    // Do NOT call nvInitialize() here: on Switch 2 libounce, nvInitialize()
-    // opens gsv (GSV1), which is a game-only service not available to plugins.
+
+    // Open legacy nvdrv:t / nvdrv:s directly (bypassing libounce's nvInitialize()
+    // which opens game-only GSV1) to query /dev/nvhost-ctrl-gpu GPU load.
+    Result nv_rc = smGetService(&g_nvdrv_srv, "nvdrv:t");
+    if (R_FAILED(nv_rc))
+        nv_rc = smGetService(&g_nvdrv_srv, "nvdrv:s");
+    if (R_SUCCEEDED(nv_rc)) {
+        if (R_SUCCEEDED(tmemCreate(&g_nvdrv_tmem, 0x1000, Perm_None))) {
+            g_nvdrv_tmem_ok = true;
+            const u32 tmem_sz = 0x1000;
+            s32 nv_err = -1;
+            nv_rc = serviceDispatchInOut(&g_nvdrv_srv, 3, tmem_sz, nv_err,
+                .in_num_handles = 2,
+                .in_handles = { CUR_PROCESS_HANDLE, g_nvdrv_tmem.handle },
+            );
+            if (R_SUCCEEDED(nv_rc) && nv_err == 0) {
+                s32 fd = -1;
+                if (R_SUCCEEDED(nvdrvLegacyOpen("/dev/nvhost-ctrl-gpu", &fd))) {
+                    m_gpu_fd = static_cast<uint32_t>(fd);
+                    m_has_nv = true;
+                }
+            }
+        }
+        if (!m_has_nv) {
+            serviceClose(&g_nvdrv_srv);
+            if (g_nvdrv_tmem_ok) {
+                tmemClose(&g_nvdrv_tmem);
+                g_nvdrv_tmem_ok = false;
+            }
+        }
+    }
 
     m_prev_wall_ticks = armGetSystemTick();
     u64 idle = 0;
@@ -52,8 +119,12 @@ void TelemetrySampler::shutdown() {
     if (m_has_fan)      fanExit();
     if (m_has_psm)      psmExit();
     if (m_has_nv) {
-        nvClose(m_gpu_fd);
-        nvExit();
+        nvdrvLegacyClose(static_cast<s32>(m_gpu_fd));
+        serviceClose(&g_nvdrv_srv);
+        if (g_nvdrv_tmem_ok) {
+            tmemClose(&g_nvdrv_tmem);
+            g_nvdrv_tmem_ok = false;
+        }
     }
 
     m_has_clkrst = m_has_ts = m_has_tc = m_has_fan = m_has_psm = m_has_nv = false;
@@ -110,10 +181,13 @@ void TelemetrySampler::sample(MangoHudTelemetry& out) {
     }
 
     if (m_has_nv) {
-        // NVGPU_GPU_IOCTL_PMU_GET_GPU_LOAD (Status-Monitor-Deux): returns 0..1000 permille.
+        // NVGPU_GPU_IOCTL_PMU_GET_GPU_LOAD (0x8004471A, verified in Switch 2
+        // nvservices /dev/nvhost-ctrl-gpu dispatcher 0x5d3d0): returns 0..1000 permille.
         constexpr u32 kNvgpuIoctlGetGpuLoad = 0x8004471Au;
         u32 gpu_load = 0;
-        if (R_SUCCEEDED(nvIoctl(m_gpu_fd, kNvgpuIoctlGetGpuLoad, &gpu_load))) {
+        if (R_SUCCEEDED(nvdrvLegacyIoctlOut(static_cast<s32>(m_gpu_fd),
+                                            kNvgpuIoctlGetGpuLoad,
+                                            &gpu_load, sizeof(gpu_load)))) {
             if (gpu_load > 1000u) gpu_load = 1000u;
             out.gpu_load_permille = static_cast<uint16_t>(gpu_load);
             out.valid_mask |= MANGOHUD_TEL_VALID_LOAD;

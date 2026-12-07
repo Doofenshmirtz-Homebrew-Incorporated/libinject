@@ -6,6 +6,7 @@
 #include "nvn_hud.hpp"
 #include "overlay_host.hpp"
 #include "../lib/kaihen/mangohud_client.h"
+#include "../lib/kaihen/ovlloader_client.h"
 
 #include <cstdio>
 #include <cstring>
@@ -76,6 +77,13 @@ struct NVNcopyRegion {
     int depth;
 };
 
+struct NVNrectangle {
+    int x;
+    int y;
+    int width;
+    int height;
+};
+
 struct NvnProcs {
     void (*memoryPoolBuilderSetDevice)(void*, const void*) = nullptr;
     void (*memoryPoolBuilderSetDefaults)(void*) = nullptr;
@@ -101,6 +109,7 @@ struct NvnProcs {
     int (*textureGetHeight)(const void*) = nullptr;
     int (*textureGetFormat)(const void*) = nullptr;
     int (*deviceGetWindowOriginMode)(const void*) = nullptr;
+    void (*windowGetCrop)(const void*, NVNrectangle*) = nullptr;
 };
 
 NvnProcs    g_nvn{};
@@ -120,6 +129,34 @@ uint64_t              g_present_idx = 0;
 
 uint8_t g_hud_rgb[ounce_overlay::kHudMaxW * ounce_overlay::kHudMaxH * 3];
 uint8_t g_hub_rgb[ounce_overlay::kHubMaxPixels * 3];
+
+// nx-ovlloader (Tesla / .ovl) bridge state — zero cost when plugin is absent.
+uint16_t        g_ovl_rgba4444[OVLLOADER_FB_MAX_PIXELS];
+OvlDisplayState g_ovl_state{};
+uint32_t        g_ovl_last_seq     = 0;
+uint32_t        g_ovl_poll_counter = 0;
+bool            g_ovl_connected    = false;
+bool            g_ovl_combo_prev   = false;
+bool            g_ovl_have_pixels  = false;
+int             g_ovl_fb_w         = 0;
+int             g_ovl_fb_h         = 0;
+
+void unpackRgba4444ToRgb888(const uint16_t* src, uint8_t* dst_rgb, int w, int h) {
+    // Blend semi-transparent Tesla overlay pixels over dark backdrop (#080A0E).
+    constexpr uint32_t kBgR = 8, kBgG = 10, kBgB = 14;
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < total; ++i) {
+        const uint16_t px = src[i];
+        const uint32_t r = ((px >> 0)  & 0xFu) * 17u;
+        const uint32_t g = ((px >> 4)  & 0xFu) * 17u;
+        const uint32_t b = ((px >> 8)  & 0xFu) * 17u;
+        const uint32_t a = ((px >> 12) & 0xFu) * 17u;
+        const uint32_t inv = 255u - a;
+        dst_rgb[i * 3 + 0] = static_cast<uint8_t>((r * a + kBgR * inv) / 255u);
+        dst_rgb[i * 3 + 1] = static_cast<uint8_t>((g * a + kBgG * inv) / 255u);
+        dst_rgb[i * 3 + 2] = static_cast<uint8_t>((b * a + kBgB * inv) / 255u);
+    }
+}
 
 // Track up to 8 builders/windows/queues and up to 8 swapchain textures each.
 constexpr int kMaxTracked = 8;
@@ -332,7 +369,7 @@ void blitPanelFp16Strips(void* queue, void* dst_tex, size_t staging_off, size_t 
 } // namespace
 
 bool nvnHudMenuIsOpen() {
-    return ounce_overlay::hostIsOverlayOpen();
+    return ounce_overlay::hostIsOverlayOpen() || (g_ovl_connected && g_ovl_state.active != 0);
 }
 
 void nvnHudTrackDeviceInit(void* device) {
@@ -375,6 +412,7 @@ void nvnHudInitProcs(const void* device, NvnGetProcFn get_proc) {
     load(g_nvn.textureGetHeight,                 "nvnTextureGetHeight");
     load(g_nvn.textureGetFormat,                 "nvnTextureGetFormat");
     load(g_nvn.deviceGetWindowOriginMode,        "nvnDeviceGetWindowOriginMode");
+    load(g_nvn.windowGetCrop,                    "nvnWindowGetCrop");
 
     g_procs_ready =
         g_nvn.memoryPoolBuilderSetDevice &&
@@ -510,8 +548,26 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     const int tex_w = (dst_tex && g_nvn.textureGetWidth) ? g_nvn.textureGetWidth(dst_tex) : 0;
     const int tex_h = (dst_tex && g_nvn.textureGetHeight) ? g_nvn.textureGetHeight(dst_tex) : 0;
     const int fmt   = (dst_tex && g_nvn.textureGetFormat) ? g_nvn.textureGetFormat(dst_tex) : kNvnFormatRGBA8;
-    if (out_width)  *out_width  = static_cast<uint16_t>(tex_w > 0 ? tex_w : 0);
-    if (out_height) *out_height = static_cast<uint16_t>(tex_h > 0 ? tex_h : 0);
+
+    // Query active NVNwindow crop rectangle so handheld mode (e.g. 1280x720 crop
+    // inside a 1920x1080 swapchain texture) and dynamic resolution place the HUD,
+    // ImGui Hub, and Tesla overlays inside the visible viewport instead of off-screen.
+    int crop_x = 0, crop_y = 0, view_w = tex_w, view_h = tex_h;
+    if (window && g_nvn.windowGetCrop && tex_w > 0 && tex_h > 0) {
+        NVNrectangle crop{};
+        g_nvn.windowGetCrop(window, &crop);
+        if (crop.width > 0 && crop.height > 0 &&
+            crop.x >= 0 && crop.y >= 0 &&
+            crop.x + crop.width <= tex_w && crop.y + crop.height <= tex_h) {
+            crop_x = crop.x;
+            crop_y = crop.y;
+            view_w = crop.width;
+            view_h = crop.height;
+        }
+    }
+
+    if (out_width)  *out_width  = static_cast<uint16_t>(view_w > 0 ? view_w : 0);
+    if (out_height) *out_height = static_cast<uint16_t>(view_h > 0 ? view_h : 0);
 
     // Step libinject host frame + registered module callbacks.
     OunceFrameInfo fi{};
@@ -520,8 +576,8 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     fi.fps_1pct_low     = low1_fps;
     fi.frametime_min_ms = min_ms;
     fi.frametime_max_ms = max_ms;
-    fi.swapchain_width  = static_cast<uint32_t>(tex_w > 0 ? tex_w : 0);
-    fi.swapchain_height = static_cast<uint32_t>(tex_h > 0 ? tex_h : 0);
+    fi.swapchain_width  = static_cast<uint32_t>(view_w > 0 ? view_w : 0);
+    fi.swapchain_height = static_cast<uint32_t>(view_h > 0 ? view_h : 0);
     fi.swapchain_format = static_cast<uint32_t>(fmt);
     fi.graphics_api     = 1; // NVN1
     fi.program_id       = mangohudClientQueryProgramId();
@@ -549,7 +605,33 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     const bool want_hud = ounce_overlay::hostRenderHud(g_hud_rgb, &hud_w, &hud_h, &hud_corner);
     const bool want_hub = ounce_overlay::hostIsOverlayOpen();
 
-    if (!want_hub && !want_hud)
+    // Poll nx-ovlloader plugin (if installed) and detect classic Tesla L+DDOWN+RS combo.
+    ++g_ovl_poll_counter;
+    if (!g_ovl_connected && (g_ovl_poll_counter == 1u || (g_ovl_poll_counter % 180u) == 0u)) {
+        g_ovl_connected = (ovlloaderClientConnect() == 0);
+    }
+    bool want_ovl = false;
+    if (g_ovl_connected) {
+        constexpr uint64_t kTeslaCombo = OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK;
+        const bool combo_now = !want_hub && ((buttons & kTeslaCombo) == kTeslaCombo);
+        const bool combo_edge = combo_now && !g_ovl_combo_prev;
+        g_ovl_combo_prev = combo_now;
+
+        // Poll every frame when active or combo pressed, otherwise every 6 frames.
+        if (g_ovl_state.active || combo_edge || (g_ovl_poll_counter % 6u) == 0u) {
+            OvlInputState in{};
+            in.buttons          = buttons;
+            in.swapchain_w      = static_cast<uint16_t>(view_w > 0 ? view_w : 0);
+            in.swapchain_h      = static_cast<uint16_t>(view_h > 0 ? view_h : 0);
+            in.toggle_requested = combo_edge ? 1u : 0u;
+            if (ovlloaderClientGetState(&in, &g_ovl_state) != 0) {
+                g_ovl_state.active = 0;
+            }
+        }
+        want_ovl = (!want_hub && g_ovl_state.active != 0);
+    }
+
+    if (!want_hub && !want_hud && !want_ovl)
         return;
     if (!dst_tex)
         return;
@@ -602,7 +684,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     const size_t cmd_off = 2 * kHudSlotBytes + 2 * kHubSlotBytes + static_cast<size_t>(slot) * kCmdBytes;
 
     const bool draw_hud = want_hud && hud_w > 0 && hud_h > 0 &&
-                          tex_w >= hud_w + kMargin && tex_h >= hud_h + kMargin;
+                          view_w >= hud_w + kMargin && view_h >= hud_h + kMargin;
     int hub_w = ounce_overlay::kHubW;
     int hub_h = ounce_overlay::kHubH;
     int hub_x = 0;
@@ -610,8 +692,30 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     bool draw_hub = false;
     if (want_hub) {
         draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_x, &hub_y);
-        if (draw_hub && (hub_w <= 0 || hub_h <= 0 || tex_w < hub_w || tex_h < hub_h)) {
+        if (draw_hub && (hub_w <= 0 || hub_h <= 0 || view_w < hub_w || view_h < hub_h)) {
             draw_hub = false;
+        }
+    } else if (want_ovl) {
+        if (g_ovl_state.frame_seq != 0 && g_ovl_state.frame_seq != g_ovl_last_seq) {
+            OvlFrameReply rep{};
+            if (ovlloaderClientGetFramebuffer(g_ovl_last_seq, g_ovl_rgba4444,
+                                              sizeof(g_ovl_rgba4444), &rep) == 0 &&
+                rep.copied != 0 && rep.width > 0 && rep.height > 0 &&
+                rep.width <= OVLLOADER_FB_MAX_W && rep.height <= OVLLOADER_FB_MAX_H) {
+                g_ovl_last_seq    = rep.frame_seq;
+                g_ovl_fb_w        = rep.width;
+                g_ovl_fb_h        = rep.height;
+                g_ovl_have_pixels = true;
+            }
+        }
+        if (g_ovl_have_pixels && g_ovl_fb_w > 0 && g_ovl_fb_h > 0 &&
+            view_w >= g_ovl_fb_w && view_h >= g_ovl_fb_h) {
+            unpackRgba4444ToRgb888(g_ovl_rgba4444, g_hub_rgb, g_ovl_fb_w, g_ovl_fb_h);
+            hub_w    = g_ovl_fb_w;
+            hub_h    = g_ovl_fb_h;
+            hub_x    = g_ovl_state.layer_x;
+            hub_y    = g_ovl_state.layer_y;
+            draw_hub = true;
         }
     }
 
@@ -621,21 +725,35 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     int hx = kMargin;
     int hy = kMargin;
     if (hud_corner == OUNCE_HUD_TOP_RIGHT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
-        hx = tex_w - hud_w - kMargin;
+        hx = view_w - hud_w - kMargin;
     if (hud_corner == OUNCE_HUD_BOTTOM_LEFT || hud_corner == OUNCE_HUD_BOTTOM_RIGHT)
-        hy = tex_h - hud_h - kMargin;
+        hy = view_h - hud_h - kMargin;
 
     int mx = hub_x;
     int my = hub_y;
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
-    if (mx + hub_w > tex_w) mx = tex_w - hub_w;
-    if (my + hub_h > tex_h) my = tex_h - hub_h;
+    if (mx + hub_w > view_w) mx = view_w - hub_w;
+    if (my + hub_h > view_h) my = view_h - hub_h;
 
     if (flip_y) {
-        hy = tex_h - hy - hud_h;
-        my = tex_h - my - hub_h;
+        hy = view_h - hy - hud_h;
+        my = view_h - my - hub_h;
     }
+
+    // Offset into the active NVNwindow crop region and clamp to texture bounds.
+    hx += crop_x;
+    hy += crop_y;
+    mx += crop_x;
+    my += crop_y;
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx + hud_w > tex_w) hx = tex_w - hud_w;
+    if (hy + hud_h > tex_h) hy = tex_h - hud_h;
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    if (mx + hub_w > tex_w) mx = tex_w - hub_w;
+    if (my + hub_h > tex_h) my = tex_h - hub_h;
 
     if (pack == PixelPacking::RGBA16F) {
         // 8-Bpp HDR path: submit in two half-height strips so existing staging slots suffice.

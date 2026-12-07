@@ -24,7 +24,7 @@ SDK_OBJS := $(OUT)/crt0.o $(OUT)/module_entry.o
 
 .PHONY: all clean
 
-all: $(OUT)/mangohud-overlay.nso $(OUT)/sample_mod.nso
+all: $(OUT)/mangohud-overlay.nso $(OUT)/sample_mod.nso $(OUT)/cheatengine.nso
 
 $(OUT):
 	mkdir -p $@
@@ -53,6 +53,16 @@ $(OUT)/sample_mod.elf: $(SDK_OBJS) $(OUT)/sample_mod.o sdk/module.ld
 	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(OUT)/sample_mod.o -lgcc -o $@
 
 $(OUT)/sample_mod.nso: $(OUT)/sample_mod.elf
+	$(ELF2NSO) $< $@
+
+# --- Cheat Engine: in-game memory viewer/editor ---
+$(OUT)/cheatengine_mod.o: cheatengine/cheatengine_mod.cpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/cheatengine.elf: $(SDK_OBJS) $(OUT)/cheatengine_mod.o sdk/module.ld
+	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(OUT)/cheatengine_mod.o -lgcc -o $@
+
+$(OUT)/cheatengine.nso: $(OUT)/cheatengine.elf
 	$(ELF2NSO) $< $@
 
 clean:

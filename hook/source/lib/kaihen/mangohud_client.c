@@ -45,6 +45,24 @@ static Result ensureRoSession(void) {
     return rc;
 }
 
+Result mangohudClientOpenNamedPlugin(const char* plugin_name, Service* out_service) {
+    if (!plugin_name || !plugin_name[0] || !out_service)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    Result rc = ensureRoSession();
+    if (R_FAILED(rc))
+        return rc;
+    Service hen;
+    rc = kaihenOpenHomebrewSession(&s_Ro, &hen);
+    if (R_SUCCEEDED(rc)) {
+        HenPluginName name;
+        memset(&name, 0, sizeof(name));
+        strncpy(name.name, plugin_name, sizeof(name.name) - 1);
+        rc = henOpenPlugin(&hen, &name, out_service);
+        serviceClose(&hen);
+    }
+    return rc;
+}
+
 static Result openPluginSession(void) {
     if (serviceIsActive(&s_Plugin))
         return 0;
