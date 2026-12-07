@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: MIT
+# Builds libinject with the shared devkit image and packages it in the kaiHEN
+# folder layout (the same folders as the PC kaiHEN directory / sdmc:/kaihen).
+# Push to main/master publishes a commit-tagged release; tags (v* / YYYYMMDD*)
+# publish versioned releases.
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    name: Build libinject
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch libokaihen
+        run: git clone --depth 1 https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git third_party/libokaihen
+
+      - name: Run host tests
+        run: make test
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Pull ounce-devkit image
+        run: |
+          image="ghcr.io/doofenshmirtz-homebrew-incorporated/buildcontainer:latest"
+          docker pull "$image"
+          docker tag "$image" ounce-devkit:latest
+
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ounce-devkit bash -euo pipefail -c '
+            make -j"$(nproc)" -C third_party/libokaihen
+            make -j"$(nproc)"
+          '
+
+      - name: Package release bundle
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME}"
+            archive="libinject-${version}.zip"
+          else
+            version="${GITHUB_SHA}"
+            archive="libinject.zip"
+          fi
+          # Same folders as kai-local: programs/ goes to sdmc:/switch/, the
+          # rest to sdmc:/kaihen/. The sample overlay ships disabled.
+          sudo chown -R "$(id -u):$(id -g)" .
+          rm -rf out dist
+          mkdir -p out/programs out/libinject out/plugins out/modules dist
+          cp overlay/build/libinject-manager.nro out/programs/
+          cp hook/deploy/subsdk9 out/libinject/subsdk9
+          cp overlay/build/libinject-plugin.nso out/plugins/
+          cp modules/build/mangohud-overlay.nso out/modules/
+          cp modules/build/sample_mod.nso out/modules/sample_mod.nso.disabled
+          (cd out && zip -q -r -X "../dist/${archive}" programs libinject plugins modules)
+          (cd dist && sha256sum "$archive" > SHA256SUMS.txt)
+          unzip -l "dist/${archive}"
+          cat dist/SHA256SUMS.txt
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libinject-${{ env.VERSION }}-${{ github.sha }}
+          path: dist/
+
+      - name: Publish GitHub Release (version tag or commit)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "libinject ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "dist/${ARCHIVE}" dist/SHA256SUMS.txt
+          else
+            tag="build-${GITHUB_SHA}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" --clobber "dist/${ARCHIVE}" dist/SHA256SUMS.txt
+              gh release edit "$tag" \
+                --prerelease=false \
+                --title "libinject ${GITHUB_SHA::7}" \
+                --notes "Build from commit ${GITHUB_SHA}."
+            else
+              gh release create "$tag" \
+                --target "$GITHUB_SHA" \
+                --title "libinject ${GITHUB_SHA::7}" \
+                --notes "Build from commit ${GITHUB_SHA}." \
+                "dist/${ARCHIVE}" dist/SHA256SUMS.txt
+            fi
+          fi
