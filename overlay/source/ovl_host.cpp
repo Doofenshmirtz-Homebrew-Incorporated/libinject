@@ -9,7 +9,7 @@
 #include "../../ovlloader/source/ovl_fb.hpp"
 #include "../../ovlloader/source/ovl_loader.hpp"
 #include "../../ovlloader/source/vi_nv_virt.hpp"
-#include "../../../ultrahand-ounce/include/ultrahand_ounce_backend.h"
+#include "../../third_party/ultrahand-ounce/include/ultrahand_ounce_backend.h"
 
 #include <kaihen/plugin.h>
 
