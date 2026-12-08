@@ -150,6 +150,15 @@ bool            g_ovl_have_pixels  = false;
 int             g_ovl_fb_w         = 0;
 int             g_ovl_fb_h         = 0;
 uint32_t        g_ovl_slot_seq[2]  = {0, 0};
+
+// kaihen-overlay toast panel (opaque RGBA4444, 720p pixels); g_toast_w == 0: none.
+static_assert(OVLLOADER_TOAST_MAX_W <= OVLLOADER_FB_MAX_W, "row buffer in unpackScale");
+static_assert(OVLLOADER_TOAST_MAX_PIXELS <= static_cast<size_t>(ounce_overlay::kHubMaxPixels),
+              "toast panel must fit g_hub_rgb");
+uint16_t        g_toast_rgba4444[OVLLOADER_TOAST_MAX_PIXELS];
+uint32_t        g_toast_seq        = 0;
+int             g_toast_w          = 0;
+int             g_toast_h          = 0;
 int             g_ovl_slot_w[2]    = {0, 0};
 int             g_ovl_slot_h[2]    = {0, 0};
 
@@ -736,9 +745,29 @@ void nvnHudRender(void* queue, void* window, int texture_index,
             }
         }
         want_ovl = (!want_hub && g_ovl_state.active != 0);
-    }
 
-    if (!want_hub && !want_hud && !want_ovl)
+        // Toasts: every frame while some are up, else every 6 frames. An
+        // older kaihen-overlay without the command just shows none.
+        if (g_ovl_connected && (g_toast_w > 0 || (g_ovl_poll_counter % 6u) == 0u)) {
+            OvlFrameReply rep{};
+            if (ovlloaderClientGetToastFrame(g_toast_seq, g_toast_rgba4444,
+                                             sizeof(g_toast_rgba4444), &rep) != 0 ||
+                rep.width == 0 || rep.width > OVLLOADER_TOAST_MAX_W ||
+                rep.height == 0 || rep.height > OVLLOADER_TOAST_MAX_H) {
+                g_toast_w   = 0;
+                g_toast_seq = rep.frame_seq;
+            } else if (rep.copied != 0) {
+                g_toast_seq = rep.frame_seq;
+                g_toast_w   = rep.width;
+                g_toast_h   = rep.height;
+            }
+        }
+    }
+    if (!g_ovl_connected)
+        g_toast_w = 0;
+    const bool want_toast = !want_hub && g_toast_w > 0;
+
+    if (!want_hub && !want_hud && !want_ovl && !want_toast)
         return;
     if (!dst_tex)
         return;
@@ -852,6 +881,29 @@ void nvnHudRender(void* queue, void* window, int texture_index,
         }
     }
 
+    // Toasts share the menu's staging slot, so they show while the menu is closed.
+    bool draw_toast = false;
+    if (!draw_hub && want_toast) {
+        int dst_w = g_toast_w;
+        int dst_h = g_toast_h;
+        if (pack != PixelPacking::RGBA16F && view_h > 720) {
+            dst_w = (g_toast_w * view_h) / 720;
+            dst_h = (g_toast_h * view_h) / 720;
+        }
+        if (view_w >= dst_w + 2 * kMargin && view_h >= dst_h + kMargin) {
+            const bool hud_left = (hud_corner == OUNCE_HUD_TOP_LEFT ||
+                                   hud_corner == OUNCE_HUD_BOTTOM_LEFT);
+            hub_w = dst_w;
+            hub_h = dst_h;
+            hub_x = (draw_hud && hud_left) ? (view_w - dst_w - kMargin) : kMargin;
+            hub_y = kMargin;
+            if (pack == PixelPacking::RGBA16F)
+                unpackRgba4444ToRgb888(g_toast_rgba4444, g_hub_rgb, g_toast_w, g_toast_h);
+            draw_hub   = true;
+            draw_toast = true;
+        }
+    }
+
     if (!draw_hud && !draw_hub)
         return;
 
@@ -903,7 +955,13 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                            reinterpret_cast<uint32_t*>(g_pool_backing + hud_off),
                            hud_w, hud_h, pack, flip_y);
     }
-    if (draw_hub) {
+    if (draw_toast && pack != PixelPacking::RGBA16F) {
+        unpackScaleRgba4444ToStaging32(
+            g_toast_rgba4444, g_toast_w, g_toast_h,
+            reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
+            hub_w, hub_h, pack, flip_y);
+        g_ovl_slot_seq[slot] = 0; // the menu's cached pixels in this slot are gone
+    } else if (draw_hub) {
         if (draw_ovl_scaled) {
             if (g_ovl_slot_seq[slot] != g_ovl_last_seq ||
                 g_ovl_slot_w[slot] != hub_w || g_ovl_slot_h[slot] != hub_h) {

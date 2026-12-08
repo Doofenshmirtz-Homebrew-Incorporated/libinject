@@ -115,6 +115,18 @@ uint32_t ovlloaderClientGetFramebuffer(uint32_t last_seq, void* dst, size_t dst_
     );
 }
 
+uint32_t ovlloaderClientGetToastFrame(uint32_t last_seq, void* dst, size_t dst_size,
+                                      OvlFrameReply* out_reply) {
+    if (!dst || dst_size == 0 || !out_reply)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (!serviceIsActive(&s_Ovl))
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    return serviceDispatchInOut(&s_Ovl, OvlLoaderCmd_GetToastFrame, last_seq, *out_reply,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers      = { { dst, dst_size } },
+    );
+}
+
 uint32_t ovlloaderClientLaunchOverlay(const char* path) {
     if (!path || !path[0])
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);

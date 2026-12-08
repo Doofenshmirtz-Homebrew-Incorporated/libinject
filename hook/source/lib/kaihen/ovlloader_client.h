@@ -32,6 +32,11 @@ uint32_t ovlloaderClientGetFramebuffer(uint32_t last_seq, void* dst, size_t dst_
                                        OvlFrameReply* out_reply);
 
 /// Requests nx-ovlloader to launch or switch to a specific .ovl file path.
+/// Copies kaihen-overlay's toast panel (opaque RGBA4444, 720p pixels) into
+/// dst when it changed since last_seq. out_reply->width == 0: no toasts.
+uint32_t ovlloaderClientGetToastFrame(uint32_t last_seq, void* dst, size_t dst_size,
+                                      OvlFrameReply* out_reply);
+
 uint32_t ovlloaderClientLaunchOverlay(const char* path);
 
 /// Shows (1), hides (0), or toggles (2) the kaihen-overlay Ultrahand visibility.
