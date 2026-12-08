@@ -41,6 +41,28 @@ struct HostCallbacks {
     bool      (*get_module_info)(uint32_t idx, uintptr_t* out_base, uint32_t* out_nsyms, bool* out_has_hash) = nullptr;
     bool      (*cfg_get_int)(const char* mod_id, const char* key, int32_t def, int32_t* out) = nullptr;
     bool      (*cfg_set_int)(const char* mod_id, const char* key, int32_t val) = nullptr;
+
+    // ABI v3 privileged & display controls (all optional; nullptr -> graceful fallback).
+    bool      (*set_clock_mhz)(uint32_t domain, uint32_t mhz, uint32_t* out_actual_mhz) = nullptr;
+    bool      (*get_brightness)(float* out_val) = nullptr;
+    bool      (*set_brightness)(float val) = nullptr;
+    bool      (*power_action)(uint32_t action) = nullptr;
+    bool      (*plugin_action)(const char* name, uint32_t action) = nullptr;
+    bool      (*get_layeredfs_modules)(uint32_t* out_mask) = nullptr;
+    bool      (*set_layeredfs_modules)(uint32_t mask) = nullptr;
+    int32_t   (*sd_list_dir)(const char* path, uint32_t offset,
+                             OunceSdDirEntry* out_entries, uint32_t max_entries,
+                             uint32_t* out_total) = nullptr;
+    int32_t   (*sd_read_text)(const char* path, uint64_t offset,
+                              char* out_buf, size_t buf_size,
+                              uint64_t* out_file_size) = nullptr;
+    void      (*set_fps_cap)(uint32_t fps) = nullptr;
+    uint32_t  (*get_fps_cap)() = nullptr;
+    void      (*set_present_interval)(int32_t interval) = nullptr;
+    int32_t   (*get_present_interval)() = nullptr;
+    bool      (*get_window_crop)(int32_t* out_x, int32_t* out_y,
+                                 int32_t* out_w, int32_t* out_h,
+                                 int32_t* out_tex_w, int32_t* out_tex_h) = nullptr;
 };
 
 /// Initializes the libinject host, Dear ImGui 1.91.8 context + Karla font atlas.

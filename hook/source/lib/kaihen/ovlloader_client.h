@@ -15,6 +15,12 @@ extern "C" {
 /// Connects to /kaihen/plugins/nx-ovlloader.nso via ldr:ro -> HEN -> OpenPlugin.
 uint32_t ovlloaderClientConnect(void);
 
+/// Closes the cached nx-ovlloader session so a subsequent connect opens fresh.
+void ovlloaderClientDisconnect(void);
+
+/// Asks HEN to restart /kaihen/plugins/nx-ovlloader.nso in-place (no hbmenu needed).
+uint32_t ovlloaderClientRestartPlugin(void);
+
 /// Returns true if currently connected to nx-ovlloader.nso.
 bool ovlloaderClientIsConnected(void);
 

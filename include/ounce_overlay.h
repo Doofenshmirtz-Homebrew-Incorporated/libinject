@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-#define OUNCE_OVERLAY_ABI_VERSION 2u
+#define OUNCE_OVERLAY_ABI_VERSION 3u
+#define OUNCE_OVERLAY_ABI_MIN_VERSION 2u
 #define OUNCE_OVERLAY_MAX_ENTRIES 32u
 
 /// Entry registration flags.
@@ -198,6 +199,60 @@ typedef struct OunceOverlayCfgTable {
     bool (*set_float)(const char* mod_id, const char* key, float val);
 } OunceOverlayCfgTable;
 
+/// Clock domains for api->ctrl.set_clock_mhz() (ABI v3+).
+typedef enum OunceClockDomain {
+    OUNCE_CLK_CPU = 0,
+    OUNCE_CLK_GPU = 1,
+    OUNCE_CLK_EMC = 2,
+} OunceClockDomain;
+
+/// Power actions for api->ctrl.power_action() (ABI v3+).
+typedef enum OuncePowerAction {
+    OUNCE_POWER_SLEEP    = 0,
+    OUNCE_POWER_REBOOT   = 1,
+    OUNCE_POWER_SHUTDOWN = 2,
+} OuncePowerAction;
+
+/// Plugin lifecycle actions for api->ctrl.plugin_action() (ABI v3+).
+typedef enum OuncePluginAction {
+    OUNCE_PLUGIN_START   = 1,
+    OUNCE_PLUGIN_STOP    = 2,
+    OUNCE_PLUGIN_RESTART = 3,
+} OuncePluginAction;
+
+/// Read-only SDMC directory entry returned by api->ctrl.sd_list_dir() (ABI v3+).
+typedef struct OunceSdDirEntry {
+    char     name[64];
+    uint64_t size;
+    uint8_t  is_dir;
+    uint8_t  reserved[7];
+} OunceSdDirEntry;
+
+/// Privileged Switch 2 system controls, SDMC read-only browser, and display/FPS
+/// controls appended in ABI v3 (preserves all ABI v2 field offsets).
+typedef struct OunceOverlayCtrlTable {
+    bool     (*set_clock_mhz)(uint32_t domain, uint32_t mhz, uint32_t* out_actual_mhz);
+    bool     (*get_brightness)(float* out_val);
+    bool     (*set_brightness)(float val);
+    bool     (*power_action)(uint32_t action);
+    bool     (*plugin_action)(const char* name, uint32_t action);
+    bool     (*get_layeredfs_modules)(uint32_t* out_mask);
+    bool     (*set_layeredfs_modules)(uint32_t mask);
+    int32_t  (*sd_list_dir)(const char* path, uint32_t offset,
+                            OunceSdDirEntry* out_entries, uint32_t max_entries,
+                            uint32_t* out_total);
+    int32_t  (*sd_read_text)(const char* path, uint64_t offset,
+                             char* out_buf, size_t buf_size,
+                             uint64_t* out_file_size);
+    void     (*set_fps_cap)(uint32_t fps);
+    uint32_t (*get_fps_cap)(void);
+    void     (*set_present_interval)(int32_t interval);
+    int32_t  (*get_present_interval)(void);
+    bool     (*get_window_crop)(int32_t* out_x, int32_t* out_y,
+                                int32_t* out_w, int32_t* out_h,
+                                int32_t* out_tex_w, int32_t* out_tex_h);
+} OunceOverlayCtrlTable;
+
 /// Top-level OunceOverlay / libinject API table.
 struct OunceOverlayApi {
     uint32_t abi_version;
@@ -215,6 +270,7 @@ struct OunceOverlayApi {
     OunceOverlaySysTable  sys;
     OunceOverlayHookTable hook;
     OunceOverlayCfgTable  cfg;
+    OunceOverlayCtrlTable ctrl; ///< Appended in ABI v3
 };
 
 /// Exported by the host subsdk so sibling subsdk mods can attach at runtime.

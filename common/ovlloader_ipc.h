@@ -29,16 +29,16 @@ typedef enum OvlFbFormat {
 typedef enum OvlLoaderCmd {
     /// Exchange HID input state and query current overlay display metadata.
     /// In: OvlInputState, Out: OvlDisplayState
-    OvlLoaderCmd_GetState      = 1,
+    OvlLoaderCmd_GetState       = 30,
     /// Copy the latest dirty framebuffer into caller's HIPC MapAlias recv buffer.
     /// In: u32 last_seq, RecvBuf: pixel data, Out: OvlFrameReply
-    OvlLoaderCmd_GetFramebuffer = 2,
+    OvlLoaderCmd_GetFramebuffer = 31,
     /// Request loading or switching to a specific .ovl file path.
     /// In: char path[120], Out: u32 result_code
-    OvlLoaderCmd_LaunchOverlay = 3,
+    OvlLoaderCmd_LaunchOverlay  = 32,
     /// Explicitly show (1), hide (0), or toggle (2) the overlay visibility.
     /// In: u32 mode, Out: u32 active
-    OvlLoaderCmd_SetVisible    = 4,
+    OvlLoaderCmd_SetVisible     = 33,
 } OvlLoaderCmd;
 
 /// Input snapshot sent from libinject (subsdk9) to nx-ovlloader each frame.

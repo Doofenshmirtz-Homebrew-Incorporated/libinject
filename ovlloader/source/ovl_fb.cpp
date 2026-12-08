@@ -54,6 +54,38 @@ void VirtualFramebuffer::init() {
     m_input = {};
 }
 
+void VirtualFramebuffer::submitSwizzledRgba4444(const uint16_t* swizzled,
+                                                uint16_t width, uint16_t height) {
+    if (!swizzled || width == 0 || height == 0)
+        return;
+
+    const uint16_t w = width  > OVLLOADER_FB_MAX_W ? OVLLOADER_FB_MAX_W : width;
+    const uint16_t h = height > OVLLOADER_FB_MAX_H ? OVLLOADER_FB_MAX_H : height;
+    const uint32_t owv = ((static_cast<uint32_t>(width) / 2u) >> 4u) << 3u;
+
+    ScopedLock guard(m_lock_storage);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint16_t* dst = &m_pixels[y * w];
+        const uint32_t y_hi = ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u) +
+                              ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
+        uint32_t x = 0;
+        for (; x + 8u <= w; x += 8u) {
+            const uint32_t off = y_hi + (((x >> 5u) << 3u) << 9u) +
+                                 ((x & 16u) << 3u) + ((x & 8u) << 1u);
+            std::memcpy(dst + x, swizzled + off, 8u * sizeof(uint16_t));
+        }
+        for (; x < w; ++x) {
+            const uint32_t off = y_hi + (((x >> 5u) << 3u) << 9u) +
+                                 ((x & 16u) << 3u) + ((x & 8u) << 1u) + (x & 7u);
+            dst[x] = swizzled[off];
+        }
+    }
+    m_fb_w   = w;
+    m_fb_h   = h;
+    m_format = OvlFbFormat_RGBA4444;
+    ++m_frame_seq;
+}
+
 void VirtualFramebuffer::submitFrame(const void* pixels, uint16_t width, uint16_t height,
                                      OvlFbFormat format, uint32_t stride_bytes) {
     if (!pixels || width == 0 || height == 0)

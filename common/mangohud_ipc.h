@@ -22,6 +22,13 @@ typedef enum MangoHudCmd {
     MangoHudCmd_LayeredFsGetModules = 8,
     MangoHudCmd_LayeredFsSetModules = 9,
     MangoHudCmd_GetMouse            = 10,
+    MangoHudCmd_SetClockMhz         = 11,
+    MangoHudCmd_GetBrightness       = 12,
+    MangoHudCmd_SetBrightness       = 13,
+    MangoHudCmd_PowerAction         = 14,
+    MangoHudCmd_PluginAction        = 15,
+    MangoHudCmd_SdListDir           = 16,
+    MangoHudCmd_SdReadText          = 17,
 } MangoHudCmd;
 
 #define MANGOHUD_LFS_MOD_ATTACH    (1u << 0) ///< [modules] attach in kaihen.ini
@@ -98,14 +105,87 @@ typedef struct MangoHudMouseState {
     uint8_t  reserved[3];
 } MangoHudMouseState;
 
+typedef enum MangoHudClockDomain {
+    MangoHudClockDomain_Cpu = 0,
+    MangoHudClockDomain_Gpu = 1,
+    MangoHudClockDomain_Emc = 2,
+} MangoHudClockDomain;
+
+/// Clock override request (mhz == 0 restores initial stock rate).
+typedef struct MangoHudClockReq {
+    uint32_t domain; ///< MangoHudClockDomain
+    uint32_t mhz;    ///< Target frequency in MHz (0 = stock)
+} MangoHudClockReq;
+
+typedef enum MangoHudPowerAction {
+    MangoHudPowerAction_Sleep    = 0,
+    MangoHudPowerAction_Reboot   = 1,
+    MangoHudPowerAction_Shutdown = 2,
+} MangoHudPowerAction;
+
+typedef enum MangoHudPluginAction {
+    MangoHudPluginAction_Start   = 1,
+    MangoHudPluginAction_Stop    = 2,
+    MangoHudPluginAction_Restart = 3,
+} MangoHudPluginAction;
+
+typedef struct MangoHudPluginActionReq {
+    char     name[48];
+    uint32_t action; ///< MangoHudPluginAction
+} MangoHudPluginActionReq;
+
+/// SDMC read-only directory listing request (NEVER touches NAND).
+typedef struct MangoHudSdListReq {
+    char     path[96];
+    uint32_t offset;
+} MangoHudSdListReq;
+
+typedef struct MangoHudSdDirEntry {
+    char     name[64];
+    uint64_t size;
+    uint8_t  is_dir;
+    uint8_t  reserved[7];
+} MangoHudSdDirEntry;
+
+typedef struct MangoHudSdListReply {
+    uint32_t count;
+    uint32_t total;
+} MangoHudSdListReply;
+
+/// SDMC read-only text slice request (NEVER touches NAND).
+typedef struct MangoHudSdReadReq {
+    char     path[96];
+    uint64_t offset;
+} MangoHudSdReadReq;
+
+typedef struct MangoHudSdReadReply {
+    uint32_t bytes_read;
+    uint32_t eof;
+    uint64_t file_size;
+} MangoHudSdReadReply;
+
 #ifdef __cplusplus
 static_assert(sizeof(MangoHudFrameSample) == 44 + 4, "MangoHudFrameSample layout");
 static_assert(sizeof(MangoHudTelemetry) == 40, "MangoHudTelemetry layout");
 static_assert(sizeof(MangoHudMouseState) == 32, "MangoHudMouseState layout");
+static_assert(sizeof(MangoHudClockReq) == 8, "MangoHudClockReq layout");
+static_assert(sizeof(MangoHudPluginActionReq) == 52, "MangoHudPluginActionReq layout");
+static_assert(sizeof(MangoHudSdListReq) == 100, "MangoHudSdListReq layout");
+static_assert(sizeof(MangoHudSdDirEntry) == 80, "MangoHudSdDirEntry layout");
+static_assert(sizeof(MangoHudSdListReply) == 8, "MangoHudSdListReply layout");
+static_assert(sizeof(MangoHudSdReadReq) == 104, "MangoHudSdReadReq layout");
+static_assert(sizeof(MangoHudSdReadReply) == 16, "MangoHudSdReadReply layout");
 #else
 _Static_assert(sizeof(MangoHudFrameSample) == 48, "MangoHudFrameSample layout");
 _Static_assert(sizeof(MangoHudTelemetry) == 40, "MangoHudTelemetry layout");
 _Static_assert(sizeof(MangoHudMouseState) == 32, "MangoHudMouseState layout");
+_Static_assert(sizeof(MangoHudClockReq) == 8, "MangoHudClockReq layout");
+_Static_assert(sizeof(MangoHudPluginActionReq) == 52, "MangoHudPluginActionReq layout");
+_Static_assert(sizeof(MangoHudSdListReq) == 100, "MangoHudSdListReq layout");
+_Static_assert(sizeof(MangoHudSdDirEntry) == 80, "MangoHudSdDirEntry layout");
+_Static_assert(sizeof(MangoHudSdListReply) == 8, "MangoHudSdListReply layout");
+_Static_assert(sizeof(MangoHudSdReadReq) == 104, "MangoHudSdReadReq layout");
+_Static_assert(sizeof(MangoHudSdReadReply) == 16, "MangoHudSdReadReply layout");
 #endif
 
 #ifdef __cplusplus

@@ -8,10 +8,14 @@ namespace mangohud {
 
 namespace {
 
-ClkrstSession g_cpu_clk{};
-ClkrstSession g_gpu_clk{};
-ClkrstSession g_emc_clk{};
-FanController g_fan_ctrl{};
+ClkrstSession  g_cpu_clk{};
+ClkrstSession  g_gpu_clk{};
+ClkrstSession  g_emc_clk{};
+FanController  g_fan_ctrl{};
+TsSession      g_ts_pcb{};
+TsSession      g_ts_soc{};
+bool           g_has_ts_pcb = false;
+bool           g_has_ts_soc = false;
 Service        g_nvdrv_srv{};
 TransferMemory g_nvdrv_tmem{};
 bool           g_nvdrv_tmem_ok = false;
@@ -60,8 +64,13 @@ void TelemetrySampler::initialize() {
         m_has_gpu_sess = R_SUCCEEDED(clkrstOpenSession(&g_gpu_clk, PcvModuleId_GPU, 3));
         m_has_emc_sess = R_SUCCEEDED(clkrstOpenSession(&g_emc_clk, PcvModuleId_EMC, 3));
     }
-    if (R_SUCCEEDED(tsInitialize()))
+    if (R_SUCCEEDED(tsInitialize())) {
         m_has_ts = true;
+        // Switch 2 ptm.prod only exposes ts root cmd 4 (OpenSession) -> child cmd 4 (f32).
+        // Per libnx ts.h: LocationInternal (0x41000001) = PCB, LocationExternal (0x41000002) = SoC.
+        g_has_ts_pcb = R_SUCCEEDED(tsOpenSession(&g_ts_pcb, TsDeviceCode_LocationInternal));
+        g_has_ts_soc = R_SUCCEEDED(tsOpenSession(&g_ts_soc, TsDeviceCode_LocationExternal));
+    }
     if (R_SUCCEEDED(tcInitialize()))
         m_has_tc = true;
     if (R_SUCCEEDED(fanInitialize())) {
@@ -113,6 +122,8 @@ void TelemetrySampler::shutdown() {
     if (m_has_gpu_sess) clkrstCloseSession(&g_gpu_clk);
     if (m_has_emc_sess) clkrstCloseSession(&g_emc_clk);
     if (m_has_clkrst)   clkrstExit();
+    if (g_has_ts_pcb) { tsSessionClose(&g_ts_pcb); g_has_ts_pcb = false; }
+    if (g_has_ts_soc) { tsSessionClose(&g_ts_soc); g_has_ts_soc = false; }
     if (m_has_ts)       tsExit();
     if (m_has_tc)       tcExit();
     if (m_has_fan_ctrl) fanControllerClose(&g_fan_ctrl);
@@ -161,14 +172,26 @@ void TelemetrySampler::sample(MangoHudTelemetry& out) {
     }
 
     if (m_has_ts) {
-        s32 temp_c = 0;
-        if (R_SUCCEEDED(tsGetTemperature(TsLocation_Internal, &temp_c))) {
-            out.soc_temp_mc = temp_c * 1000;
+        float temp_f = 0.0f;
+        if (g_has_ts_soc && R_SUCCEEDED(tsSessionGetTemperature(&g_ts_soc, &temp_f))) {
+            out.soc_temp_mc = static_cast<int32_t>(temp_f * 1000.0f);
             out.valid_mask |= MANGOHUD_TEL_VALID_TEMPS;
         }
-        if (R_SUCCEEDED(tsGetTemperature(TsLocation_External, &temp_c))) {
-            out.pcb_temp_mc = temp_c * 1000;
+        if (g_has_ts_pcb && R_SUCCEEDED(tsSessionGetTemperature(&g_ts_pcb, &temp_f))) {
+            out.pcb_temp_mc = static_cast<int32_t>(temp_f * 1000.0f);
             out.valid_mask |= MANGOHUD_TEL_VALID_TEMPS;
+        }
+        // Legacy fallback if sessions didn't open on older firmware
+        if (!g_has_ts_soc && !g_has_ts_pcb) {
+            s32 temp_c = 0;
+            if (R_SUCCEEDED(tsGetTemperature(TsLocation_External, &temp_c))) {
+                out.soc_temp_mc = temp_c * 1000;
+                out.valid_mask |= MANGOHUD_TEL_VALID_TEMPS;
+            }
+            if (R_SUCCEEDED(tsGetTemperature(TsLocation_Internal, &temp_c))) {
+                out.pcb_temp_mc = temp_c * 1000;
+                out.valid_mask |= MANGOHUD_TEL_VALID_TEMPS;
+            }
         }
     }
 
@@ -214,6 +237,18 @@ void TelemetrySampler::sample(MangoHudTelemetry& out) {
         if (R_SUCCEEDED(psmGetChargerType(&charger))) {
             out.charging = (charger != PsmChargerType_Unconnected) ? 1 : 0;
             out.valid_mask |= MANGOHUD_TEL_VALID_BATTERY;
+        }
+        // Switch 2 ptm.prod PSM root cmd 17 -> 84-byte power-state snapshot
+        // (+0x38 PowerSupplyVoltage mV, +0x3c PowerSupplyCurrent mA).
+        uint8_t psm_snap[84] = {};
+        if (R_SUCCEEDED(serviceDispatchOut(psmGetServiceSession(), 17, psm_snap))) {
+            uint32_t v_mv = 0, i_ma = 0;
+            std::memcpy(&v_mv, psm_snap + 0x38, 4);
+            std::memcpy(&i_ma, psm_snap + 0x3c, 4);
+            if (v_mv > 0 && i_ma > 0) {
+                out.power_mw = static_cast<int32_t>((static_cast<uint64_t>(v_mv) * i_ma) / 1000ULL);
+                out.valid_mask |= MANGOHUD_TEL_VALID_BATTERY;
+            }
         }
     }
 

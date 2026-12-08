@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vi_overlay.hpp"
+#include "vi2_probe.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -131,9 +132,17 @@ Result ViOverlay::initialize(int* out_service_tier) {
 #if defined(__SWITCH2__)
     // On Switch 2, libounce's framebufferCreate() and vi2Initialize() both call
     // gsvInitialize() -> appletInitialize(), which deadlocks AM/VI if called from
-    // an AppletType_None background plugin. Refuse safely instead of hanging.
-    if (appletGetAppletType() == AppletType_None)
-        return MAKERESULT(Module_Libnx, LibnxError_IncompatSysVer);
+    // an AppletType_None background plugin. Use direct vi2:v IGrvisorSession +
+    // IUserQuickSession pitch-linear RGBA8888 overlay instead.
+    if (appletGetAppletType() == AppletType_None) {
+        const Result rc = m_vi2_global.initialize(m_log_fn, m_log_user);
+        if (R_SUCCEEDED(rc)) {
+            m_use_vi2_global = true;
+            m_ready = true;
+            if (out_service_tier) *out_service_tier = 2;
+        }
+        return rc;
+    }
 #endif
     // Only use Manager (vi:m) or System (vi:s) for a resident overlay layer.
     // NEVER fall back to ViServiceType_Application (vi:u): holding the single
@@ -179,6 +188,10 @@ Result ViOverlay::initialize(int* out_service_tier) {
 }
 
 void ViOverlay::shutdown() {
+    if (m_use_vi2_global) {
+        m_vi2_global.shutdown();
+        m_use_vi2_global = false;
+    }
     if (m_fb_open)      { framebufferClose(&m_fb);    m_fb_open = false; }
     if (m_win_open)     { nwindowClose(&m_win);       m_win_open = false; }
     if (m_layer_open)   { viCloseLayer(&m_layer);     m_layer_open = false; }
@@ -193,16 +206,29 @@ void ViOverlay::draw(const FrameStats& stats, const float* graph_ms, size_t grap
     if (!m_ready)
         return;
 
-    u32 stride_bytes = 0;
-    auto* fb = reinterpret_cast<uint32_t*>(framebufferBegin(&m_fb, &stride_bytes));
-    if (!fb)
-        return;
-    const uint32_t stride_px = stride_bytes / 4u;
+    uint32_t* fb = nullptr;
+    uint32_t stride_px = 0;
+    if (m_use_vi2_global) {
+        fb = m_vi2_global.beginFrame(&stride_px);
+        if (!fb)
+            return;
+        std::memset(fb, 0, Vi2GlobalOverlay::kSingleBufBytes);
+    } else {
+        u32 stride_bytes = 0;
+        fb = reinterpret_cast<uint32_t*>(framebufferBegin(&m_fb, &stride_bytes));
+        if (!fb)
+            return;
+        stride_px = stride_bytes / 4u;
+    }
 
     if (!m_visible) {
-        for (uint32_t y = 0; y < kHeight; ++y)
-            std::memset(fb + y * stride_px, 0, kWidth * 4u);
-        framebufferEnd(&m_fb);
+        if (m_use_vi2_global) {
+            m_vi2_global.presentFrame();
+        } else {
+            for (uint32_t y = 0; y < kHeight; ++y)
+                std::memset(fb + y * stride_px, 0, kWidth * 4u);
+            framebufferEnd(&m_fb);
+        }
         return;
     }
 
@@ -276,7 +302,11 @@ void ViOverlay::draw(const FrameStats& stats, const float* graph_ms, size_t grap
         }
     }
 
-    framebufferEnd(&m_fb);
+    if (m_use_vi2_global) {
+        m_vi2_global.presentFrame();
+    } else {
+        framebufferEnd(&m_fb);
+    }
 }
 
 } // namespace mangohud

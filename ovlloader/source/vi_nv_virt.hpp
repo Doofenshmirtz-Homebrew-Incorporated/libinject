@@ -23,7 +23,11 @@ enum class VirtSessionKind : uint8_t {
     ViMgrDisplay,
     ViBinder,
     NvDrv,
+    Hid,
+    HidAppletRes,
     HidSys,
+    FatalTrap,
+    PlUser,
 };
 
 struct NvMapEntry {
@@ -55,14 +59,30 @@ void deswizzleBlockLinear(const uint8_t* src, uint8_t* dst,
                           uint32_t width, uint32_t height,
                           uint32_t bpp, uint32_t block_height_log2);
 
+/// Virtual client handles exported by SmVirtualizer for Switch 1 libnx
+/// EntryType_OverrideService (Switch 1 libnx _smInitialize ignores "sm:" override
+/// and instead checks per-service overrides in smGetServiceWrapper).
+struct VirtServiceHandles {
+    Handle sm_proxy = INVALID_HANDLE;
+    Handle vi_mgr   = INVALID_HANDLE;
+    Handle nvdrv    = INVALID_HANDLE;
+    Handle hid      = INVALID_HANDLE;
+    Handle hidsys   = INVALID_HANDLE;
+    Handle pl_user  = INVALID_HANDLE;
+    Handle fatal    = INVALID_HANDLE;
+};
+
 /// Virtual service host running on a single background thread inside nx-ovlloader.
 class SmVirtualizer {
 public:
     /// Starts the local SM + virtual vi/nvdrv/hidsys server thread.
     /// `upstream_sm` is HEN's real SM session (from pluginRuntimeBorrowSmSession).
-    /// Returns the client handle of the local SM proxy in `*out_sm_client`.
-    Result start(VirtualFramebuffer* fb, Handle upstream_sm, Handle* out_sm_client);
+    Result start(VirtualFramebuffer* fb, Handle upstream_sm, VirtServiceHandles* out_handles);
     void stop();
+
+    /// Queries Switch 2 pl:u cmd 2000 (cached) and returns the real shared-font
+    /// SharedMemory size in bytes (0 if unavailable).
+    u32 queryRealPlShmemSize();
 
 private:
     struct SessionSlot {
@@ -84,7 +104,11 @@ private:
     void handleViMgrDisplay(int slot);
     void handleViBinder(int slot);
     void handleNvDrv(int slot);
+    void handleHid(int slot);
+    void handleHidAppletRes(int slot);
     void handleHidSys(int slot);
+    void handleFatalTrap(int slot);
+    void handlePlUser(int slot);
 
     bool handleBinderTransact(uint32_t code, const uint8_t* in_parcel, size_t in_size,
                               uint8_t* out_parcel, size_t out_cap, size_t* out_size);
@@ -116,7 +140,25 @@ private:
     TransferMemory m_real_nvdrv_tmem{};
     bool           m_real_nvdrv_ready = false;
 
+    // Real Switch 2 pl:u session for translating Switch 1 pl:u cmds 0..5 -> Switch 2 2000/2010.
+    Service m_real_pl{};
+    bool    m_real_pl_ready = false;
+    Handle  m_pl_shmem_handle = INVALID_HANDLE;
+    u32     m_pl_shmem_size = 0;
+
+    // Virtual HidSharedMemory (0x40000 bytes) fed from VirtualFramebuffer::getInput()
+    // at 60 Hz, avoiding hid ARUID/session conflicts with libinject-plugin.nso.
+    SharedMemory m_hid_shmem{};
+    bool         m_hid_shmem_owned = false;
+    Handle       m_hid_shmem_handle = INVALID_HANDLE;
+    u64          m_hid_sample_num = 1;
+    int          m_combo_pulse_frames = 0;
+
+    void initVirtualHidShmem();
+    void updateVirtualHidShmem();
+
     void ensureRealNvDrv();
+    void ensureRealPl();
     static void vsyncThreadEntry(void* arg);
 
     SessionSlot m_sessions[kMaxVirtSessions]{};

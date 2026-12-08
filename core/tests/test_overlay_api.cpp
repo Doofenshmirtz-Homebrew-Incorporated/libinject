@@ -5,6 +5,7 @@
 //   - Always-on HUD canvas API (api->hud) driven by MangoHud example module
 //   - External C sample_mod.c + Dear ImGui 1.91.8 + Karla Base Hub rasterizer
 #include "../../include/libinject.hpp"
+#include "../../common/mangohud_ipc.h"
 #include "../../hook/source/program/overlay_host.hpp"
 #include "../../hook/source/program/builtin_mods.hpp"
 #include "../../modules/mangohud/mangohud_mod.hpp"
@@ -380,6 +381,27 @@ int main() {
 
     // Verify Console ring buffer captured startup logs from probe, mangohud, sample_mod, cpp_mod.
     assert(api->sys.get_log_count() >= 4);
+
+    // Verify ABI v2/v3 compatibility and ctrl table fallback + layout contracts.
+    static_assert(sizeof(OunceSdDirEntry) == sizeof(MangoHudSdDirEntry), "SdDirEntry ABI match");
+    static_assert(offsetof(OunceOverlayApi, ctrl) > offsetof(OunceOverlayApi, cfg), "ctrl appended after cfg");
+    assert(libinjectGetApi(1) == nullptr);
+    assert(libinjectGetApi(2) == api);
+    assert(libinjectGetApi(3) == api);
+    assert(libinjectGetApi(4) == nullptr);
+    assert(api->ctrl.set_fps_cap != nullptr && api->ctrl.get_fps_cap != nullptr);
+    assert(api->ctrl.set_present_interval != nullptr && api->ctrl.get_present_interval != nullptr);
+    api->ctrl.set_fps_cap(40u);
+    assert(api->ctrl.get_fps_cap() == 40u);
+    api->ctrl.set_fps_cap(0u);
+    assert(api->ctrl.get_fps_cap() == 0u);
+    api->ctrl.set_present_interval(2);
+    assert(api->ctrl.get_present_interval() == 2);
+    api->ctrl.set_present_interval(-1);
+    assert(api->ctrl.get_present_interval() == -1);
+    int32_t cx = -1, cy = -1, cw = 0, ch = 0, tw = 0, th = 0;
+    assert(api->ctrl.get_window_crop(&cx, &cy, &cw, &ch, &tw, &th));
+    assert(cx == 0 && cy == 0 && cw == 3840 && ch == 2160 && tw == 3840 && th == 2160);
 
     // Unregister probe -> fires on_shutdown.
     api->unregister_entry(probe_h);

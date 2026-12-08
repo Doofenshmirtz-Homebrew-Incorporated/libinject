@@ -6,6 +6,9 @@ KAIHEN_INCLUDE  ?= $(KAIHEN_DIR)/include
 DRAKO3D_DIR     ?= ../third_party/drako3d
 IMGUI_DIR       ?= ../third_party/imgui
 CORE_LIB        ?= ../core/build/libmangohud_core.a
+ULTRAHAND_DIR   ?= ../../ultrahand-ounce
+ULTRAHAND_LIB   ?= $(ULTRAHAND_DIR)/build_ns2/libultrahand_ounce.a
+PORTLIBS        ?= $(DEVKITPRO)/portlibs/switch
 
 include $(LIBOUNCE)/switch2_cpu.mk
 
@@ -45,12 +48,22 @@ $(OUT)/%.o: source/%.cpp | $(OUT)
 $(OUT)/%.o: source/%.S shaders/imgui_vsh.dksh shaders/imgui_fsh.dksh ../hook/deploy/subsdk9 | $(OUT)
 	$(PREFIX)gcc $(ARCH) -c $< -o $@
 
+$(OUT)/ovl_%.o: ../ovlloader/source/%.cpp | $(OUT)
+	$(CXX) $(CXXFLAGS) -I../ovlloader/source -c $< -o $@
+
+$(OUT)/ovl_trampoline.o: ../ovlloader/source/trampoline.S | $(OUT)
+	$(PREFIX)gcc $(ARCH) -c $< -o $@
+
+OVL_OBJS := $(OUT)/ovl_host.o $(OUT)/ovl_ovl_fb.o $(OUT)/ovl_ovl_loader.o $(OUT)/ovl_vi_nv_virt.o $(OUT)/ovl_deswizzle.o $(OUT)/ovl_trampoline.o
+
 # 1. Resident kaiHEN helper plugin (/kaihen/plugins/libinject-plugin.nso)
-$(OUT)/libinject-plugin.elf: $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o $(OUT)/switch.specs
+$(OUT)/libinject-plugin.elf: $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_probe.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o $(ULTRAHAND_LIB) $(OUT)/switch.specs
 	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
-	    $(OUT)/plugin_main.o $(OUT)/vi_overlay.o $(OUT)/telemetry.o ../core/build/mangohud_stats.o \
+	    $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_probe.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o \
+	    -Wl,--start-group $(ULTRAHAND_LIB) -Wl,--end-group \
+	    -L$(PORTLIBS)/lib -lminizip -lz \
 	    -L$(KAIHEN_DIR)/build -lkaihen_plugin \
-	    -L$(LIBOUNCE)/lib -lounce_core -o $@
+	    -L$(LIBOUNCE)/lib -lounce_core -lm -o $@
 
 $(OUT)/libinject-plugin.nso: $(OUT)/libinject-plugin.elf
 	$(ELF2NSO) $< $@

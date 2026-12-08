@@ -7,6 +7,7 @@
 
 #include "../../common/mangohud_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
+#include "vi2_global_overlay.hpp"
 #include <switch.h>
 
 namespace mangohud {
@@ -16,7 +17,13 @@ public:
     static constexpr uint32_t kWidth  = 320;
     static constexpr uint32_t kHeight = 136;
 
+    using LogFn = void (*)(void* user, const char* line);
+
+    void setLogger(LogFn fn, void* user) { m_log_fn = fn; m_log_user = user; }
+
     /// Opens a top-level vi layer (tries Manager -> System -> Application).
+    /// On Switch 2 background plugins (AppletType_None), runs the non-destructive
+    /// VI2 global-overlay probe and logs its results instead of deadlocking.
     /// Returns 0 on success or the last failing Result.
     Result initialize(int* out_service_tier);
     void shutdown();
@@ -38,6 +45,12 @@ private:
     bool        m_layer_open = false;
     bool        m_win_open = false;
     bool        m_fb_open = false;
+
+    LogFn       m_log_fn = nullptr;
+    void*       m_log_user = nullptr;
+
+    Vi2GlobalOverlay m_vi2_global{};
+    bool             m_use_vi2_global = false;
 
     ViDisplay   m_display{};
     ViLayer     m_layer{};

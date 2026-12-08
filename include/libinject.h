@@ -26,6 +26,11 @@ typedef OunceHudTable         LibInjectHudTable;
 typedef OunceOverlaySysTable  LibInjectSysTable;
 typedef OunceOverlayHookTable LibInjectHookTable;
 typedef OunceOverlayCfgTable  LibInjectCfgTable;
+typedef OunceClockDomain      LibInjectClockDomain;
+typedef OuncePowerAction      LibInjectPowerAction;
+typedef OuncePluginAction     LibInjectPluginAction;
+typedef OunceSdDirEntry       LibInjectSdDirEntry;
+typedef OunceOverlayCtrlTable LibInjectCtrlTable;
 typedef OunceOverlayApi       LibInjectApi;
 typedef OunceOverlayModMainFn LibInjectModMainFn;
 

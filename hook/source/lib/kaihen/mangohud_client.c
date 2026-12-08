@@ -63,6 +63,24 @@ Result mangohudClientOpenNamedPlugin(const char* plugin_name, Service* out_servi
     return rc;
 }
 
+Result mangohudClientRunPluginAction(const char* plugin_name, uint32_t action) {
+    if (!plugin_name || !plugin_name[0])
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    Result rc = ensureRoSession();
+    if (R_FAILED(rc))
+        return rc;
+    Service hen;
+    rc = kaihenOpenHomebrewSession(&s_Ro, &hen);
+    if (R_SUCCEEDED(rc)) {
+        HenPluginName name;
+        memset(&name, 0, sizeof(name));
+        strncpy(name.name, plugin_name, sizeof(name.name) - 1);
+        rc = henRunPluginAction(&hen, &name, (HenPluginAction)action);
+        serviceClose(&hen);
+    }
+    return rc;
+}
+
 static Result openPluginSession(void) {
     if (serviceIsActive(&s_Plugin))
         return 0;
@@ -93,6 +111,18 @@ uint32_t mangohudClientConnect(void) {
         return 0;
     s_ConnectAttempted = true;
     return openPluginSession();
+}
+
+Service* mangohudClientBorrowPluginService(void) {
+    if (!serviceIsActive(&s_Plugin))
+        return NULL;
+    return &s_Plugin;
+}
+
+void mangohudClientDisconnectPlugin(void) {
+    if (serviceIsActive(&s_Plugin))
+        serviceClose(&s_Plugin);
+    s_ConnectAttempted = false;
 }
 
 uint32_t mangohudClientSubmitFrame(const MangoHudFrameSample* sample) {
@@ -204,6 +234,90 @@ bool mangohudClientSetLayeredFsModules(uint32_t mask) {
     if (!serviceIsActive(&s_Plugin))
         return false;
     return R_SUCCEEDED(serviceDispatchIn(&s_Plugin, MangoHudCmd_LayeredFsSetModules, mask));
+}
+
+bool mangohudClientSetClockMhz(uint32_t domain, uint32_t mhz, uint32_t* out_actual_mhz) {
+    if (out_actual_mhz) *out_actual_mhz = 0;
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    MangoHudClockReq req = { domain, mhz };
+    uint32_t actual = 0;
+    if (R_FAILED(serviceDispatchInOut(&s_Plugin, MangoHudCmd_SetClockMhz, req, actual)))
+        return false;
+    if (out_actual_mhz) *out_actual_mhz = actual;
+    return true;
+}
+
+bool mangohudClientGetBrightness(float* out_val) {
+    if (!out_val)
+        return false;
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    float val = 0.5f;
+    if (R_FAILED(serviceDispatchOut(&s_Plugin, MangoHudCmd_GetBrightness, val)))
+        return false;
+    *out_val = val;
+    return true;
+}
+
+bool mangohudClientSetBrightness(float val) {
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    return R_SUCCEEDED(serviceDispatchIn(&s_Plugin, MangoHudCmd_SetBrightness, val));
+}
+
+bool mangohudClientPowerAction(uint32_t action) {
+    if (!serviceIsActive(&s_Plugin))
+        return false;
+    return R_SUCCEEDED(serviceDispatchIn(&s_Plugin, MangoHudCmd_PowerAction, action));
+}
+
+int32_t mangohudClientSdListDir(const char* path, uint32_t offset,
+                                MangoHudSdDirEntry* out_entries, uint32_t max_entries,
+                                uint32_t* out_total) {
+    if (out_total) *out_total = 0;
+    if (!path || !out_entries || max_entries == 0 || !serviceIsActive(&s_Plugin))
+        return -1;
+    MangoHudSdListReq req;
+    memset(&req, 0, sizeof(req));
+    copyStr(req.path, sizeof(req.path), path);
+    req.offset = offset;
+    MangoHudSdListReply reply;
+    memset(&reply, 0, sizeof(reply));
+    Result rc = serviceDispatchInOut(&s_Plugin, MangoHudCmd_SdListDir, req, reply,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers      = { { out_entries, (size_t)max_entries * sizeof(MangoHudSdDirEntry) } },
+    );
+    if (R_FAILED(rc))
+        return -1;
+    if (out_total) *out_total = reply.total;
+    return (int32_t)reply.count;
+}
+
+int32_t mangohudClientSdReadText(const char* path, uint64_t offset,
+                                 char* out_buf, size_t buf_size,
+                                 uint64_t* out_file_size) {
+    if (out_file_size) *out_file_size = 0;
+    if (!path || !out_buf || buf_size < 2 || !serviceIsActive(&s_Plugin))
+        return -1;
+    MangoHudSdReadReq req;
+    memset(&req, 0, sizeof(req));
+    copyStr(req.path, sizeof(req.path), path);
+    req.offset = offset;
+    MangoHudSdReadReply reply;
+    memset(&reply, 0, sizeof(reply));
+    Result rc = serviceDispatchInOut(&s_Plugin, MangoHudCmd_SdReadText, req, reply,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers      = { { out_buf, buf_size } },
+    );
+    if (R_FAILED(rc))
+        return -1;
+    if (reply.bytes_read < buf_size)
+        out_buf[reply.bytes_read] = '\0';
+    else
+        out_buf[buf_size - 1] = '\0';
+    if (out_file_size) *out_file_size = reply.file_size;
+    return (int32_t)reply.bytes_read;
 }
 
 int mangohudClientListKaihenPlugins(OunceBridgedPlugin* out_plugins, int max_plugins) {

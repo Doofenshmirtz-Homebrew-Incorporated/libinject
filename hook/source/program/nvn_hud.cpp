@@ -18,15 +18,15 @@ namespace {
 
 constexpr int kMargin = 32;
 
-// Pool layout (total = 9520 KiB = 9.30 MiB, 4 KiB-aligned):
-//   [0..2)  HUD staging slots:  2 *  480 KiB =  960 KiB (360*340*4   =   489,600 B)
-//   [2..4)  Base Hub slots:     2 * 4264 KiB = 8528 KiB (1240*880*4  = 4,364,800 B)
-//   [4..6)  Command memory:     2 *   16 KiB =   32 KiB
+// Pool layout (total = 23680 KiB = 23.12 MiB, 4 KiB-aligned):
+//   [0..2)  HUD staging slots:  2 *   480 KiB =   960 KiB (360*340*4   =    489,600 B)
+//   [2..4)  Hub/Ovl slots:      2 * 11344 KiB = 22688 KiB (1344*2160*4 = 11,612,160 B, full 4K height)
+//   [4..6)  Command memory:     2 *    16 KiB =    32 KiB
 // Note: For 8-Bpp HDR formats (RGBA16F / RGBX16F), HUD and Hub are blitted in
 // two horizontal strips (each half height) so they fit cleanly in the exact
 // same staging slots with zero extra memory!
 constexpr size_t kHudSlotBytes = 480 * 1024;
-constexpr size_t kHubSlotBytes = 4264 * 1024;
+constexpr size_t kHubSlotBytes = 11344 * 1024;
 constexpr size_t kCmdBytes     = 16 * 1024;
 constexpr size_t kPoolBytes    = 2 * kHudSlotBytes + 2 * kHubSlotBytes + 2 * kCmdBytes;
 constexpr size_t kCtrlBytes    = 8 * 1024;
@@ -110,7 +110,16 @@ struct NvnProcs {
     int (*textureGetFormat)(const void*) = nullptr;
     int (*deviceGetWindowOriginMode)(const void*) = nullptr;
     void (*windowGetCrop)(const void*, NVNrectangle*) = nullptr;
+    void (*windowSetPresentInterval)(void*, int) = nullptr;
 };
+
+int32_t g_present_interval_override = -1;
+int32_t g_game_present_interval     = 1;
+int32_t g_applied_present_interval  = -1;
+void*   g_last_present_window       = nullptr;
+
+int32_t g_last_crop_x = 0, g_last_crop_y = 0, g_last_crop_w = 0, g_last_crop_h = 0;
+int32_t g_last_tex_w  = 0, g_last_tex_h  = 0;
 
 NvnProcs    g_nvn{};
 const void* g_last_device = nullptr;
@@ -140,6 +149,9 @@ bool            g_ovl_combo_prev   = false;
 bool            g_ovl_have_pixels  = false;
 int             g_ovl_fb_w         = 0;
 int             g_ovl_fb_h         = 0;
+uint32_t        g_ovl_slot_seq[2]  = {0, 0};
+int             g_ovl_slot_w[2]    = {0, 0};
+int             g_ovl_slot_h[2]    = {0, 0};
 
 void unpackRgba4444ToRgb888(const uint16_t* src, uint8_t* dst_rgb, int w, int h) {
     // Blend semi-transparent Tesla overlay pixels over dark backdrop (#080A0E).
@@ -226,6 +238,49 @@ void packRgbToStaging32(const uint8_t* src, uint32_t* dst,
         for (int x = 0; x < w; ++x) {
             out[x] = packPixel32(row[0], row[1], row[2], 240, pack);
             row += 3;
+        }
+    }
+}
+
+void unpackScaleRgba4444ToStaging32(const uint16_t* src, int src_w, int src_h,
+                                    uint32_t* dst, int dst_w, int dst_h,
+                                    PixelPacking pack, bool flip_y) {
+    constexpr uint32_t kBgR = 8, kBgG = 10, kBgB = 14;
+    uint32_t row_packed[OVLLOADER_FB_MAX_W];
+    int last_sy = -1;
+
+    for (int y = 0; y < dst_h; ++y) {
+        const int dy = flip_y ? (dst_h - 1 - y) : y;
+        const int sy = (dy * src_h) / dst_h;
+        if (sy != last_sy) {
+            last_sy = sy;
+            const uint16_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(src_w);
+            for (int sx = 0; sx < src_w; ++sx) {
+                const uint16_t px = srow[sx];
+                const uint32_t r = ((px >> 0)  & 0xFu) * 17u;
+                const uint32_t g = ((px >> 4)  & 0xFu) * 17u;
+                const uint32_t b = ((px >> 8)  & 0xFu) * 17u;
+                const uint32_t a = ((px >> 12) & 0xFu) * 17u;
+                const uint32_t inv = 255u - a;
+                const uint32_t tr = r * a + kBgR * inv + 128u;
+                const uint32_t tg = g * a + kBgG * inv + 128u;
+                const uint32_t tb = b * a + kBgB * inv + 128u;
+                const uint8_t or8 = static_cast<uint8_t>((tr + (tr >> 8)) >> 8);
+                const uint8_t og8 = static_cast<uint8_t>((tg + (tg >> 8)) >> 8);
+                const uint8_t ob8 = static_cast<uint8_t>((tb + (tb >> 8)) >> 8);
+                row_packed[sx] = packPixel32(or8, og8, ob8, 240, pack);
+            }
+        }
+        uint32_t* out = dst + static_cast<size_t>(y) * static_cast<size_t>(dst_w);
+        if (dst_w == src_w) {
+            std::memcpy(out, row_packed, static_cast<size_t>(dst_w) * sizeof(uint32_t));
+        } else {
+            uint32_t acc = 0;
+            const uint32_t step = (static_cast<uint32_t>(src_w) << 16) / static_cast<uint32_t>(dst_w);
+            for (int x = 0; x < dst_w; ++x, acc += step) {
+                const uint32_t sx = acc >> 16;
+                out[x] = row_packed[sx < static_cast<uint32_t>(src_w) ? sx : static_cast<uint32_t>(src_w - 1)];
+            }
         }
     }
 }
@@ -372,6 +427,15 @@ bool nvnHudMenuIsOpen() {
     return ounce_overlay::hostIsOverlayOpen() || (g_ovl_connected && g_ovl_state.active != 0);
 }
 
+void nvnHudNotifyOverlayVisible(bool visible) {
+    if (visible) {
+        g_ovl_connected    = true;
+        g_ovl_state.active = 1;
+    } else {
+        g_ovl_state.active = 0;
+    }
+}
+
 void nvnHudTrackDeviceInit(void* device) {
     if (device)
         g_last_device = device;
@@ -413,6 +477,7 @@ void nvnHudInitProcs(const void* device, NvnGetProcFn get_proc) {
     load(g_nvn.textureGetFormat,                 "nvnTextureGetFormat");
     load(g_nvn.deviceGetWindowOriginMode,        "nvnDeviceGetWindowOriginMode");
     load(g_nvn.windowGetCrop,                    "nvnWindowGetCrop");
+    load(g_nvn.windowSetPresentInterval,         "nvnWindowSetPresentInterval");
 
     g_procs_ready =
         g_nvn.memoryPoolBuilderSetDevice &&
@@ -569,6 +634,24 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     if (out_width)  *out_width  = static_cast<uint16_t>(view_w > 0 ? view_w : 0);
     if (out_height) *out_height = static_cast<uint16_t>(view_h > 0 ? view_h : 0);
 
+    g_last_crop_x = crop_x;
+    g_last_crop_y = crop_y;
+    g_last_crop_w = view_w;
+    g_last_crop_h = view_h;
+    g_last_tex_w  = tex_w;
+    g_last_tex_h  = tex_h;
+
+    if (window && g_nvn.windowSetPresentInterval) {
+        const int32_t desired = (g_present_interval_override >= 0)
+                                    ? g_present_interval_override
+                                    : g_game_present_interval;
+        if (window != g_last_present_window || desired != g_applied_present_interval) {
+            g_last_present_window      = window;
+            g_applied_present_interval = desired;
+            g_nvn.windowSetPresentInterval(window, desired);
+        }
+    }
+
     // Step libinject host frame + registered module callbacks.
     OunceFrameInfo fi{};
     fi.fps_avg          = fps;
@@ -605,14 +688,15 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     const bool want_hud = ounce_overlay::hostRenderHud(g_hud_rgb, &hud_w, &hud_h, &hud_corner);
     const bool want_hub = ounce_overlay::hostIsOverlayOpen();
 
-    // Poll nx-ovlloader plugin (if installed) and detect classic Tesla L+DDOWN+RS combo.
+    // Poll nx-ovlloader plugin (if installed) and detect D-Right + ZR combo.
     ++g_ovl_poll_counter;
-    if (!g_ovl_connected && (g_ovl_poll_counter == 1u || (g_ovl_poll_counter % 180u) == 0u)) {
+    g_ovl_connected = ovlloaderClientIsConnected();
+    if (!g_ovl_connected && (g_ovl_poll_counter == 1u || (g_ovl_poll_counter % 120u) == 0u)) {
         g_ovl_connected = (ovlloaderClientConnect() == 0);
     }
     bool want_ovl = false;
     if (g_ovl_connected) {
-        constexpr uint64_t kTeslaCombo = OUNCE_BTN_L | OUNCE_BTN_DOWN | OUNCE_BTN_RSTICK;
+        constexpr uint64_t kTeslaCombo = OUNCE_BTN_RIGHT | OUNCE_BTN_ZR;
         const bool combo_now = !want_hub && ((buttons & kTeslaCombo) == kTeslaCombo);
         const bool combo_edge = combo_now && !g_ovl_combo_prev;
         g_ovl_combo_prev = combo_now;
@@ -626,6 +710,8 @@ void nvnHudRender(void* queue, void* window, int texture_index,
             in.toggle_requested = combo_edge ? 1u : 0u;
             if (ovlloaderClientGetState(&in, &g_ovl_state) != 0) {
                 g_ovl_state.active = 0;
+                ovlloaderClientDisconnect();
+                g_ovl_connected = false;
             }
         }
         want_ovl = (!want_hub && g_ovl_state.active != 0);
@@ -690,10 +776,14 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     int hub_x = 0;
     int hub_y = 0;
     bool draw_hub = false;
+    bool draw_ovl_scaled = false;
     if (want_hub) {
         draw_hub = ounce_overlay::hostRenderHub(g_hub_rgb, &hub_w, &hub_h, &hub_x, &hub_y);
         if (draw_hub && (hub_w <= 0 || hub_h <= 0 || view_w < hub_w || view_h < hub_h)) {
             draw_hub = false;
+        }
+        if (draw_hub) {
+            g_ovl_slot_seq[slot] = 0;
         }
     } else if (want_ovl) {
         if (g_ovl_state.frame_seq != 0 && g_ovl_state.frame_seq != g_ovl_last_seq) {
@@ -710,12 +800,34 @@ void nvnHudRender(void* queue, void* window, int texture_index,
         }
         if (g_ovl_have_pixels && g_ovl_fb_w > 0 && g_ovl_fb_h > 0 &&
             view_w >= g_ovl_fb_w && view_h >= g_ovl_fb_h) {
-            unpackRgba4444ToRgb888(g_ovl_rgba4444, g_hub_rgb, g_ovl_fb_w, g_ovl_fb_h);
-            hub_w    = g_ovl_fb_w;
-            hub_h    = g_ovl_fb_h;
-            hub_x    = g_ovl_state.layer_x;
-            hub_y    = g_ovl_state.layer_y;
-            draw_hub = true;
+            if (pack == PixelPacking::RGBA16F) {
+                unpackRgba4444ToRgb888(g_ovl_rgba4444, g_hub_rgb, g_ovl_fb_w, g_ovl_fb_h);
+                hub_w    = g_ovl_fb_w;
+                hub_h    = g_ovl_fb_h;
+                hub_x    = g_ovl_state.layer_x;
+                hub_y    = g_ovl_state.layer_y;
+                draw_hub = true;
+            } else {
+                // Scale Tesla/Ultrahand (448x720) proportionally to 100% of active viewport height,
+                // matching Switch 1 VI layer scaling (448x720@720p, 672x1080@1080p, 896x1440@1440p, 1344x2160@4K).
+                int dst_h = view_h;
+                int dst_w = (g_ovl_fb_w * dst_h) / g_ovl_fb_h;
+                if (dst_w > view_w) {
+                    dst_w = view_w;
+                    dst_h = (g_ovl_fb_h * dst_w) / g_ovl_fb_w;
+                }
+                while (dst_h > g_ovl_fb_h &&
+                       static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u > kHubSlotBytes) {
+                    dst_h = (dst_h * 9) / 10;
+                    dst_w = (g_ovl_fb_w * dst_h) / g_ovl_fb_h;
+                }
+                hub_w = dst_w;
+                hub_h = dst_h;
+                hub_x = (static_cast<int>(g_ovl_state.layer_x) * dst_h) / g_ovl_fb_h;
+                hub_y = (static_cast<int>(g_ovl_state.layer_y) * dst_h) / g_ovl_fb_h;
+                draw_hub        = true;
+                draw_ovl_scaled = true;
+            }
         }
     }
 
@@ -771,9 +883,22 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                            hud_w, hud_h, pack, flip_y);
     }
     if (draw_hub) {
-        packRgbToStaging32(g_hub_rgb,
-                           reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
-                           hub_w, hub_h, pack, flip_y);
+        if (draw_ovl_scaled) {
+            if (g_ovl_slot_seq[slot] != g_ovl_last_seq ||
+                g_ovl_slot_w[slot] != hub_w || g_ovl_slot_h[slot] != hub_h) {
+                unpackScaleRgba4444ToStaging32(
+                    g_ovl_rgba4444, g_ovl_fb_w, g_ovl_fb_h,
+                    reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
+                    hub_w, hub_h, pack, flip_y);
+                g_ovl_slot_seq[slot] = g_ovl_last_seq;
+                g_ovl_slot_w[slot]   = hub_w;
+                g_ovl_slot_h[slot]   = hub_h;
+            }
+        } else {
+            packRgbToStaging32(g_hub_rgb,
+                               reinterpret_cast<uint32_t*>(g_pool_backing + hub_off),
+                               hub_w, hub_h, pack, flip_y);
+        }
     }
 
     __asm__ volatile("dsb sy" ::: "memory");
@@ -798,6 +923,36 @@ void nvnHudRender(void* queue, void* window, int texture_index,
 
     const NVNcommandHandle handle = g_nvn.commandBufferEndRecording(g_cmdbuf_obj);
     g_nvn.queueSubmitCommands(queue, 1, &handle);
+}
+
+void nvnHudSetPresentIntervalOverride(int32_t interval) {
+    if (interval < -1) interval = -1;
+    if (interval > 4)  interval = 4;
+    g_present_interval_override = interval;
+}
+
+int32_t nvnHudGetPresentIntervalOverride() {
+    return g_present_interval_override;
+}
+
+int32_t nvnHudFilterPresentInterval(void* window, int32_t game_interval) {
+    g_game_present_interval = game_interval;
+    if (window) g_last_present_window = window;
+    const int32_t eff = (g_present_interval_override >= 0) ? g_present_interval_override : game_interval;
+    g_applied_present_interval = eff;
+    return eff;
+}
+
+bool nvnHudGetLastCrop(int32_t* out_x, int32_t* out_y,
+                       int32_t* out_w, int32_t* out_h,
+                       int32_t* out_tex_w, int32_t* out_tex_h) {
+    if (out_x)     *out_x     = g_last_crop_x;
+    if (out_y)     *out_y     = g_last_crop_y;
+    if (out_w)     *out_w     = g_last_crop_w;
+    if (out_h)     *out_h     = g_last_crop_h;
+    if (out_tex_w) *out_tex_w = g_last_tex_w;
+    if (out_tex_h) *out_tex_h = g_last_tex_h;
+    return g_last_tex_w > 0 && g_last_tex_h > 0;
 }
 
 } // namespace mangohud

@@ -35,8 +35,25 @@ void nvnHudTrackQueueBuilderDevice(void* builder, const void* device);
 /// Associates a tracked NVNqueue with the device from its builder.
 void nvnHudTrackQueueInit(void* queue, const void* builder);
 
-/// Returns true while the in-game Dear ImGui Base Hub is open (+ & -).
+/// Returns true while the in-game Dear ImGui Base Hub or Ultrahand overlay is open.
 bool nvnHudMenuIsOpen();
+
+/// Immediately marks the native Ultrahand overlay visible/hidden so input swallowing
+/// stays continuous across the ImGui -> Ultrahand handoff without a 1-frame leak.
+void nvnHudNotifyOverlayVisible(bool visible);
+
+/// Present-interval override (-1 = game default, 0 = uncapped, 1 = 60 Hz, 2 = 30 Hz).
+void    nvnHudSetPresentIntervalOverride(int32_t interval);
+int32_t nvnHudGetPresentIntervalOverride();
+
+/// Called by the nvnWindowSetPresentInterval hook to record the game's requested
+/// interval and return the effective interval to pass to NVN.
+int32_t nvnHudFilterPresentInterval(void* window, int32_t game_interval);
+
+/// Returns the most recent swapchain crop rectangle and backing texture size.
+bool nvnHudGetLastCrop(int32_t* out_x, int32_t* out_y,
+                       int32_t* out_w, int32_t* out_h,
+                       int32_t* out_tex_w, int32_t* out_tex_h);
 
 /// Steps the libinject host frame and blits any active HUD panel + Base Hub
 /// onto window's texture_index before Present.

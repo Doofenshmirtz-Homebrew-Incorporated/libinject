@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "../../../common/mangohud_ipc.h"
 
@@ -60,6 +61,19 @@ bool mangohudClientCfgSetInt(const char* mod_id, const char* key, int32_t val);
 /// Reads/writes [modules] flags (MANGOHUD_LFS_MOD_*) in sdmc:/kaihen/config/kaihen.ini.
 bool mangohudClientGetLayeredFsModules(uint32_t* out_mask);
 bool mangohudClientSetLayeredFsModules(uint32_t mask);
+
+/// Privileged Switch 2 controls (ABI v3) routed via libinject-plugin.nso or HEN.
+bool    mangohudClientSetClockMhz(uint32_t domain, uint32_t mhz, uint32_t* out_actual_mhz);
+bool    mangohudClientGetBrightness(float* out_val);
+bool    mangohudClientSetBrightness(float val);
+bool    mangohudClientPowerAction(uint32_t action);
+uint32_t mangohudClientRunPluginAction(const char* plugin_name, uint32_t action);
+int32_t mangohudClientSdListDir(const char* path, uint32_t offset,
+                                MangoHudSdDirEntry* out_entries, uint32_t max_entries,
+                                uint32_t* out_total);
+int32_t mangohudClientSdReadText(const char* path, uint64_t offset,
+                                 char* out_buf, size_t buf_size,
+                                 uint64_t* out_file_size);
 
 /// Enumerates all running kaiHEN plugins exposing KaihenPluginSettings.
 int  mangohudClientListKaihenPlugins(OunceBridgedPlugin* out_plugins, int max_plugins);

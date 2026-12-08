@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ovl_fb.hpp"
+#include "vi_nv_virt.hpp"
 #include <switch.h>
 #include <atomic>
 #include <cstdint>
@@ -13,9 +14,23 @@ class OvlLoader {
 public:
     static constexpr const char* kDefaultOvlPath = "sdmc:/switch/.overlays/ovlmenu.ovl";
 
-    /// Initializes the loader. `sm_override_handle` is the client session to
-    /// SmVirtualizer (passed to .ovl via EntryType_OverrideService "sm:").
-    Result start(VirtualFramebuffer* fb, Handle sm_override_handle, Handle fs_override_handle);
+    /// Initializes the loader with virtual service handles and HEN's FS/SM roots.
+    Result start(VirtualFramebuffer* fb, SmVirtualizer* sm_virt,
+                 const VirtServiceHandles& virt_handles,
+                 Handle fs_override_handle, Handle upstream_sm_handle);
+
+    /// Initializes the loader for synchronous single-shot execution on the caller's thread.
+    void initDirect(VirtualFramebuffer* fb, SmVirtualizer* sm_virt,
+                    const VirtServiceHandles& virt_handles,
+                    Handle fs_override_handle, Handle upstream_sm_handle,
+                    Handle host_thread_handle);
+
+    /// Runs a single Switch 1 .ovl synchronously and returns any envSetNextLoad chainload target.
+    Result runOnce(const char* path, const char* argv_str,
+                   char* out_next_path, size_t next_path_cap,
+                   char* out_next_argv, size_t next_argv_cap,
+                   int32_t* out_ret);
+
     void stop();
 
     /// Requests loading/switching to a specific .ovl path on the next cycle
@@ -28,8 +43,11 @@ private:
     Result loadAndRunOne(const char* path, const char* argv_str, int32_t* out_ret);
 
     VirtualFramebuffer* m_fb = nullptr;
-    Handle m_sm_override = INVALID_HANDLE;
+    SmVirtualizer*      m_sm_virt = nullptr;
+    VirtServiceHandles  m_virt{};
     Handle m_fs_override = INVALID_HANDLE;
+    Handle m_upstream_sm = INVALID_HANDLE;
+    Handle m_host_thread = INVALID_HANDLE;
 
     Thread m_thread{};
     bool   m_thread_started = false;

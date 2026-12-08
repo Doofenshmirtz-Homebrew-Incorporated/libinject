@@ -4,7 +4,10 @@
 // polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
 // persisted to sdmc:/kaihen/config/libinject-plugin.cfg.
 #include "../../common/mangohud_ipc.h"
+#include "../../common/ovlloader_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
+#include "ovl_host.hpp"
+#include "sys_control.hpp"
 #include "telemetry.hpp"
 #include "vi_overlay.hpp"
 
@@ -20,7 +23,24 @@
 
 extern "C" {
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0x200000;
+size_t __nx_heap_size = 0x400000;
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+
+void __libnx_initheap(void) {
+    void* addr = nullptr;
+    size_t size = __nx_heap_size;
+    Result rc = svcSetHeapSize(&addr, size);
+    if (R_FAILED(rc) && size > 0x200000) {
+        size = 0x200000;
+        rc = svcSetHeapSize(&addr, size);
+    }
+    if (R_FAILED(rc))
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
+    fake_heap_start = static_cast<char*>(addr);
+    fake_heap_end   = static_cast<char*>(addr) + size;
+}
+
 void __appInit(void) {}
 void __appExit(void) {}
 }
@@ -49,6 +69,7 @@ struct PluginContext {
     uint64_t last_usb_mouse_seq = 0;
 
     mangohud::FrametimeTracker tracker;
+    mangohud::SysControl       sys_ctrl;
     MangoHudFrameSample latest_frame{};
     MangoHudTelemetry   latest_telemetry{};
     uint64_t            frame_seq = 0;
@@ -57,7 +78,7 @@ struct PluginContext {
         { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
         { "telemetry",  "Hardware Telemetry",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
         { "logging",    "Write Plugin Log",          KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
     };
     KaihenPluginSettingsTable settings_table{};
 };
@@ -606,7 +627,8 @@ Result onSettingApply(void* raw_ctx, const KaihenPluginSetting* setting) {
 }
 
 Result handleCommand(u32 command_id, const void* input, size_t input_size,
-                     void* output, size_t* output_size, void* raw_ctx) {
+                     void* output, size_t* output_size,
+                     PluginServiceBuffers* buffers, void* raw_ctx) {
     auto* ctx = static_cast<PluginContext*>(raw_ctx);
     *output_size = 0;
 
@@ -615,6 +637,11 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         command_id == KaihenPluginSettingsCommand_SetSetting) {
         return kaihenPluginSettingsHandle(&ctx->settings_table, command_id,
                                           input, input_size, output, output_size);
+    }
+
+    if (command_id >= OvlLoaderCmd_GetState && command_id <= OvlLoaderCmd_SetVisible) {
+        return mangohud::ovlHostHandleCommand(command_id, input, input_size,
+                                              output, output_size, buffers);
     }
 
     switch (command_id) {
@@ -751,6 +778,104 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         return 0;
     }
 
+    case MangoHudCmd_SetClockMhz: {
+        if (!input || input_size < sizeof(MangoHudClockReq))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        MangoHudClockReq req{};
+        std::memcpy(&req, input, sizeof(req));
+        uint32_t actual_mhz = 0;
+        mutexLock(&ctx->lock);
+        const Result rc = ctx->sys_ctrl.setClockMhz(req.domain, req.mhz, &actual_mhz);
+        mutexUnlock(&ctx->lock);
+        if (R_FAILED(rc))
+            return rc;
+        std::memcpy(output, &actual_mhz, sizeof(actual_mhz));
+        *output_size = sizeof(actual_mhz);
+        return 0;
+    }
+
+    case MangoHudCmd_GetBrightness: {
+        float val = 0.5f;
+        mutexLock(&ctx->lock);
+        const Result rc = ctx->sys_ctrl.getBrightness(&val);
+        mutexUnlock(&ctx->lock);
+        if (R_FAILED(rc))
+            return rc;
+        std::memcpy(output, &val, sizeof(val));
+        *output_size = sizeof(val);
+        return 0;
+    }
+
+    case MangoHudCmd_SetBrightness: {
+        if (!input || input_size < sizeof(float))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        float val = 0.5f;
+        std::memcpy(&val, input, sizeof(val));
+        mutexLock(&ctx->lock);
+        const Result rc = ctx->sys_ctrl.setBrightness(val);
+        mutexUnlock(&ctx->lock);
+        return rc;
+    }
+
+    case MangoHudCmd_PowerAction: {
+        if (!input || input_size < sizeof(uint32_t))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        uint32_t action = 0;
+        std::memcpy(&action, input, sizeof(action));
+        mutexLock(&ctx->lock);
+        const Result rc = ctx->sys_ctrl.powerAction(action);
+        mutexUnlock(&ctx->lock);
+        return rc;
+    }
+
+    case MangoHudCmd_SdListDir: {
+        if (!input || input_size < sizeof(MangoHudSdListReq) ||
+            !buffers || !buffers->recv_buf ||
+            buffers->recv_buf_size < sizeof(MangoHudSdDirEntry))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        MangoHudSdListReq req{};
+        std::memcpy(&req, input, sizeof(req));
+        req.path[sizeof(req.path) - 1] = '\0';
+        const size_t max_entries = buffers->recv_buf_size / sizeof(MangoHudSdDirEntry);
+        MangoHudSdListReply reply{};
+        mutexLock(&ctx->lock);
+        Result rc = ctx->sd_ok
+            ? mangohud::SysControl::sdListDir(
+                  &ctx->sd, req.path, req.offset,
+                  static_cast<MangoHudSdDirEntry*>(buffers->recv_buf),
+                  max_entries, &reply)
+            : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+        mutexUnlock(&ctx->lock);
+        if (R_FAILED(rc))
+            return rc;
+        std::memcpy(output, &reply, sizeof(reply));
+        *output_size = sizeof(reply);
+        return 0;
+    }
+
+    case MangoHudCmd_SdReadText: {
+        if (!input || input_size < sizeof(MangoHudSdReadReq) ||
+            !buffers || !buffers->recv_buf || buffers->recv_buf_size < 2)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        MangoHudSdReadReq req{};
+        std::memcpy(&req, input, sizeof(req));
+        req.path[sizeof(req.path) - 1] = '\0';
+        MangoHudSdReadReply reply{};
+        mutexLock(&ctx->lock);
+        Result rc = ctx->sd_ok
+            ? mangohud::SysControl::sdReadText(
+                  &ctx->sd, req.path, req.offset,
+                  static_cast<char*>(buffers->recv_buf),
+                  buffers->recv_buf_size, &reply)
+            : MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+        mutexUnlock(&ctx->lock);
+        if (R_FAILED(rc))
+            return rc;
+        std::memcpy(output, &reply, sizeof(reply));
+        *output_size = sizeof(reply);
+        return 0;
+    }
+
     default:
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
@@ -774,11 +899,14 @@ int main(void) {
     ctx.settings_table.context  = &ctx;
 
     PluginService server{};
-    rc = pluginServiceStart(&server, control, handleCommand, &ctx);
+    rc = pluginServiceStartEx(&server, control, handleCommand, &ctx);
     if (R_FAILED(rc)) {
         pluginRuntimeExit();
         return rc;
     }
+
+    Handle exit_event = INVALID_HANDLE;
+    (void)pluginServiceAcceptExit(&server, &exit_event);
 
     // Signal bootstrap immediately — never touch extra SM services before ready!
     svcSignalEvent(ready);
@@ -798,6 +926,14 @@ int main(void) {
 
     ctx.hid_ok = initPluginHid(&ctx.nmouse_ok);
     loadConfig(&ctx);
+    ctx.settings[Set_ViOverlay].value = 1;
+    mangohud::ovlHostSetLogger(
+        [](void* user, const char* line) {
+            auto* c = static_cast<PluginContext*>(user);
+            if (c && line)
+                logPlugin(c, line);
+        },
+        &ctx);
 
     {
         char line[160];
@@ -814,6 +950,13 @@ int main(void) {
     mangohud::TelemetrySampler sampler;
     bool sampler_inited = false;
     mangohud::ViOverlay overlay;
+    overlay.setLogger(
+        [](void* user, const char* line) {
+            auto* c = static_cast<PluginContext*>(user);
+            if (c && line)
+                logPlugin(c, line);
+        },
+        &ctx);
     bool vi_attempted = false;
 
     uint32_t tick = 0;
@@ -843,8 +986,9 @@ int main(void) {
                           "mangohud.nso: vi_rc=0x%x tier=%d ready=%d\n",
                           vi_rc, vi_tier, overlay.isReady() ? 1 : 0);
             logPlugin(&ctx, line);
-        } else if (!want_vi && overlay.isReady()) {
-            overlay.shutdown();
+        } else if (!want_vi) {
+            if (overlay.isReady())
+                overlay.shutdown();
             vi_attempted = false;
         }
 
@@ -887,11 +1031,18 @@ int main(void) {
         }
 
         ++tick;
-        svcSleepThread(100000000LL); // 100 ms
+        if (exit_event != INVALID_HANDLE) {
+            if (svcWaitSynchronizationSingle(exit_event, 100000000LL) != KERNELRESULT(TimedOut))
+                break;
+        } else {
+            svcSleepThread(100000000LL); // 100 ms
+        }
     }
 
     if (overlay.isReady()) overlay.shutdown();
     pluginServiceStop(&server);
+    mangohud::ovlHostShutdown();
+    ctx.sys_ctrl.shutdown();
     if (sampler_inited) sampler.shutdown();
     if (ctx.sd_ok) {
         fsFsClose(&ctx.sd);

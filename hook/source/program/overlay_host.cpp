@@ -117,6 +117,9 @@ bool           g_focus_body            = false;
 bool           g_want_pane_focus       = true;
 bool           g_imgui_wants_b         = false;
 int            g_last_sidebar_focus    = -1;
+uint64_t       g_swallow_nav_mask      = 0;
+bool           g_pending_left_exit     = false;
+ImGuiID        g_left_pre_nav_id       = 0;
 int            g_rebind_state          = 0; // 0=idle, 1=wait_release, 2=capturing
 uint64_t       g_rebind_peak           = 0;
 float          g_rebind_timer          = 0.0f;
@@ -675,6 +678,87 @@ bool cfgSetFloat(const char* mod_id, const char* key, float val) {
     return cfgSetInt(mod_id, key, bits);
 }
 
+// ============================================================================
+// ABI v3 Privileged System, SDMC Read-Only Browser & Display/FPS Controls
+// ============================================================================
+uint32_t g_fallback_fps_cap          = 0;
+int32_t  g_fallback_present_interval = -1;
+
+bool ctrlSetClockMhz(uint32_t domain, uint32_t mhz, uint32_t* out_actual_mhz) {
+    if (out_actual_mhz) *out_actual_mhz = 0;
+    return g_cbs.set_clock_mhz ? g_cbs.set_clock_mhz(domain, mhz, out_actual_mhz) : false;
+}
+bool ctrlGetBrightness(float* out_val) {
+    if (!out_val) return false;
+    return g_cbs.get_brightness ? g_cbs.get_brightness(out_val) : false;
+}
+bool ctrlSetBrightness(float val) {
+    return g_cbs.set_brightness ? g_cbs.set_brightness(val) : false;
+}
+bool ctrlPowerAction(uint32_t action) {
+    return g_cbs.power_action ? g_cbs.power_action(action) : false;
+}
+bool ctrlPluginAction(const char* name, uint32_t action) {
+    if (!name || !name[0]) return false;
+    return g_cbs.plugin_action ? g_cbs.plugin_action(name, action) : false;
+}
+bool ctrlGetLayeredFsModules(uint32_t* out_mask) {
+    if (!out_mask) return false;
+    return g_cbs.get_layeredfs_modules ? g_cbs.get_layeredfs_modules(out_mask) : false;
+}
+bool ctrlSetLayeredFsModules(uint32_t mask) {
+    return g_cbs.set_layeredfs_modules ? g_cbs.set_layeredfs_modules(mask) : false;
+}
+int32_t ctrlSdListDir(const char* path, uint32_t offset,
+                      OunceSdDirEntry* out_entries, uint32_t max_entries,
+                      uint32_t* out_total) {
+    if (out_total) *out_total = 0;
+    if (!path || !out_entries || max_entries == 0) return -1;
+    return g_cbs.sd_list_dir
+        ? g_cbs.sd_list_dir(path, offset, out_entries, max_entries, out_total)
+        : -1;
+}
+int32_t ctrlSdReadText(const char* path, uint64_t offset,
+                       char* out_buf, size_t buf_size,
+                       uint64_t* out_file_size) {
+    if (out_file_size) *out_file_size = 0;
+    if (!path || !out_buf || buf_size < 2) return -1;
+    return g_cbs.sd_read_text
+        ? g_cbs.sd_read_text(path, offset, out_buf, buf_size, out_file_size)
+        : -1;
+}
+void ctrlSetFpsCap(uint32_t fps) {
+    g_fallback_fps_cap = fps;
+    if (g_cbs.set_fps_cap)
+        g_cbs.set_fps_cap(fps);
+}
+uint32_t ctrlGetFpsCap() {
+    return g_cbs.get_fps_cap ? g_cbs.get_fps_cap() : g_fallback_fps_cap;
+}
+void ctrlSetPresentInterval(int32_t interval) {
+    if (interval < -1) interval = -1;
+    if (interval > 4)  interval = 4;
+    g_fallback_present_interval = interval;
+    if (g_cbs.set_present_interval)
+        g_cbs.set_present_interval(interval);
+}
+int32_t ctrlGetPresentInterval() {
+    return g_cbs.get_present_interval ? g_cbs.get_present_interval() : g_fallback_present_interval;
+}
+bool ctrlGetWindowCrop(int32_t* out_x, int32_t* out_y,
+                       int32_t* out_w, int32_t* out_h,
+                       int32_t* out_tex_w, int32_t* out_tex_h) {
+    if (g_cbs.get_window_crop)
+        return g_cbs.get_window_crop(out_x, out_y, out_w, out_h, out_tex_w, out_tex_h);
+    if (out_x) *out_x = 0;
+    if (out_y) *out_y = 0;
+    if (out_w) *out_w = static_cast<int32_t>(g_frame_info.swapchain_width);
+    if (out_h) *out_h = static_cast<int32_t>(g_frame_info.swapchain_height);
+    if (out_tex_w) *out_tex_w = static_cast<int32_t>(g_frame_info.swapchain_width);
+    if (out_tex_h) *out_tex_h = static_cast<int32_t>(g_frame_info.swapchain_height);
+    return g_frame_info.swapchain_width > 0 && g_frame_info.swapchain_height > 0;
+}
+
 OunceOverlayApi g_api = {
     OUNCE_OVERLAY_ABI_VERSION,
     sizeof(OunceOverlayApi),
@@ -741,6 +825,22 @@ OunceOverlayApi g_api = {
         cfgGetFloat,
         cfgSetFloat,
     },
+    {
+        ctrlSetClockMhz,
+        ctrlGetBrightness,
+        ctrlSetBrightness,
+        ctrlPowerAction,
+        ctrlPluginAction,
+        ctrlGetLayeredFsModules,
+        ctrlSetLayeredFsModules,
+        ctrlSdListDir,
+        ctrlSdReadText,
+        ctrlSetFpsCap,
+        ctrlGetFpsCap,
+        ctrlSetPresentInterval,
+        ctrlGetPresentInterval,
+        ctrlGetWindowCrop,
+    },
 };
 
 // --- Fast CPU Software Rasterizer for Dear ImGui ImDrawData ---
@@ -749,13 +849,30 @@ inline float edgeFn(float ax, float ay, float bx, float by, float cx, float cy) 
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
+inline uint8_t blendByte(uint8_t dst, uint8_t src, uint32_t a) {
+    const uint32_t t = static_cast<uint32_t>(dst) * (255u - a) + static_cast<uint32_t>(src) * a + 128u;
+    return static_cast<uint8_t>((t + (t >> 8)) >> 8);
+}
+
+inline uint32_t mul255(uint32_t a, uint32_t b) {
+    const uint32_t t = a * b + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
-    for (int i = 0; i < w * h; ++i) {
-        rgb[i * 3 + 0] = 14;
-        rgb[i * 3 + 1] = 16;
-        rgb[i * 3 + 2] = 20;
+    // Fast clear to dark backdrop (#0E1014).
+    const int total_px = w * h;
+    uint8_t* cp = rgb;
+    for (int i = 0; i < total_px; ++i, cp += 3) {
+        cp[0] = 14;
+        cp[1] = 16;
+        cp[2] = 20;
     }
     if (!dd) return;
+
+    const bool has_tex = (g_font_alpha && g_font_w > 0 && g_font_h > 0);
+    const float fw = static_cast<float>(g_font_w);
+    const float fh = static_cast<float>(g_font_h);
 
     for (int n = 0; n < dd->CmdListsCount; ++n) {
         const ImDrawList* cmd_list = dd->CmdLists[n];
@@ -773,9 +890,124 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
             if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) continue;
 
             for (unsigned int ei = 0; ei + 2 < pcmd.ElemCount; ei += 3) {
-                const ImDrawVert& v0 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 0] + pcmd.VtxOffset];
-                const ImDrawVert& v1 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 1] + pcmd.VtxOffset];
-                const ImDrawVert& v2 = vtx_buf[idx_buf[pcmd.IdxOffset + ei + 2] + pcmd.VtxOffset];
+                const unsigned int i0 = idx_buf[pcmd.IdxOffset + ei + 0] + pcmd.VtxOffset;
+                const unsigned int i1 = idx_buf[pcmd.IdxOffset + ei + 1] + pcmd.VtxOffset;
+                const unsigned int i2 = idx_buf[pcmd.IdxOffset + ei + 2] + pcmd.VtxOffset;
+
+                // Fast path for ImGui axis-aligned 2-triangle quads (rects + text glyphs):
+                // PrimRect / PrimRectUV emit (i0, i1, i2, i0, i2, i3) with v0=TL, v1=TR, v2=BR, v3=BL.
+                if (ei + 5 < pcmd.ElemCount) {
+                    const unsigned int i3 = idx_buf[pcmd.IdxOffset + ei + 3] + pcmd.VtxOffset;
+                    const unsigned int i4 = idx_buf[pcmd.IdxOffset + ei + 4] + pcmd.VtxOffset;
+                    const unsigned int i5 = idx_buf[pcmd.IdxOffset + ei + 5] + pcmd.VtxOffset;
+                    if (i0 == i3 && i2 == i4) {
+                        const ImDrawVert& qa = vtx_buf[i0];
+                        const ImDrawVert& qb = vtx_buf[i1];
+                        const ImDrawVert& qc = vtx_buf[i2];
+                        const ImDrawVert& qd = vtx_buf[i5];
+                        if (qa.pos.y == qb.pos.y && qb.pos.x == qc.pos.x &&
+                            qc.pos.y == qd.pos.y && qd.pos.x == qa.pos.x &&
+                            qa.pos.x < qb.pos.x && qa.pos.y < qc.pos.y &&
+                            qa.col == qb.col && qa.col == qc.col && qa.col == qd.col) {
+                            const uint32_t c0 = qa.col;
+                            const uint8_t r0 = static_cast<uint8_t>((c0 >> 0) & 0xFF);
+                            const uint8_t g0 = static_cast<uint8_t>((c0 >> 8) & 0xFF);
+                            const uint8_t b0 = static_cast<uint8_t>((c0 >> 16) & 0xFF);
+                            const uint32_t a0 = (c0 >> 24) & 0xFFu;
+                            if (a0 == 0u) {
+                                ei += 3;
+                                continue;
+                            }
+                            const int rx0 = std::max(clip_x0, static_cast<int>(std::ceil(qa.pos.x - 0.5f)));
+                            const int ry0 = std::max(clip_y0, static_cast<int>(std::ceil(qa.pos.y - 0.5f)));
+                            const int rx1 = std::min(clip_x1, static_cast<int>(std::ceil(qb.pos.x - 0.5f)));
+                            const int ry1 = std::min(clip_y1, static_cast<int>(std::ceil(qc.pos.y - 0.5f)));
+                            if (rx0 >= rx1 || ry0 >= ry1) {
+                                ei += 3;
+                                continue;
+                            }
+
+                            const bool quad_same_uv =
+                                (qa.uv.x == qb.uv.x && qa.uv.x == qc.uv.x && qa.uv.x == qd.uv.x &&
+                                 qa.uv.y == qb.uv.y && qa.uv.y == qc.uv.y && qa.uv.y == qd.uv.y);
+                            if (quad_same_uv) {
+                                uint32_t alpha = a0;
+                                if (has_tex) {
+                                    const int tx = std::clamp(static_cast<int>(qa.uv.x * fw), 0, g_font_w - 1);
+                                    const int ty = std::clamp(static_cast<int>(qa.uv.y * fh), 0, g_font_h - 1);
+                                    alpha = mul255(alpha, g_font_alpha[ty * g_font_w + tx]);
+                                }
+                                if (alpha == 255u) {
+                                    for (int y = ry0; y < ry1; ++y) {
+                                        uint8_t* dst = rgb + (y * w + rx0) * 3;
+                                        for (int x = rx0; x < rx1; ++x, dst += 3) {
+                                            dst[0] = r0;
+                                            dst[1] = g0;
+                                            dst[2] = b0;
+                                        }
+                                    }
+                                } else if (alpha > 0u) {
+                                    for (int y = ry0; y < ry1; ++y) {
+                                        uint8_t* dst = rgb + (y * w + rx0) * 3;
+                                        for (int x = rx0; x < rx1; ++x, dst += 3) {
+                                            dst[0] = blendByte(dst[0], r0, alpha);
+                                            dst[1] = blendByte(dst[1], g0, alpha);
+                                            dst[2] = blendByte(dst[2], b0, alpha);
+                                        }
+                                    }
+                                }
+                                ei += 3;
+                                continue;
+                            }
+
+                            if (has_tex &&
+                                qa.uv.y == qb.uv.y && qb.uv.x == qc.uv.x &&
+                                qc.uv.y == qd.uv.y && qd.uv.x == qa.uv.x) {
+                                const float inv_qw = 1.0f / (qb.pos.x - qa.pos.x);
+                                const float inv_qh = 1.0f / (qc.pos.y - qa.pos.y);
+                                const float du_dx  = (qb.uv.x - qa.uv.x) * fw * inv_qw;
+                                const float dv_dy  = (qc.uv.y - qa.uv.y) * fh * inv_qh;
+                                const float u0_f   = qa.uv.x * fw + ((static_cast<float>(rx0) + 0.5f) - qa.pos.x) * du_dx;
+                                const float v0_f   = qa.uv.y * fh + ((static_cast<float>(ry0) + 0.5f) - qa.pos.y) * dv_dy;
+                                const int32_t du_fp = static_cast<int32_t>(du_dx * 65536.0f);
+                                const int32_t dv_fp = static_cast<int32_t>(dv_dy * 65536.0f);
+                                const int32_t u_start_fp = static_cast<int32_t>(u0_f * 65536.0f);
+                                int32_t v_fp = static_cast<int32_t>(v0_f * 65536.0f);
+                                const int max_tx = g_font_w - 1;
+                                const int max_ty = g_font_h - 1;
+                                for (int y = ry0; y < ry1; ++y, v_fp += dv_fp) {
+                                    int ty = v_fp >> 16;
+                                    if (ty < 0) ty = 0; else if (ty > max_ty) ty = max_ty;
+                                    const uint8_t* tex_row = g_font_alpha + ty * g_font_w;
+                                    uint8_t* dst = rgb + (y * w + rx0) * 3;
+                                    int32_t u_fp = u_start_fp;
+                                    for (int x = rx0; x < rx1; ++x, dst += 3, u_fp += du_fp) {
+                                        int tx = u_fp >> 16;
+                                        if (tx < 0) tx = 0; else if (tx > max_tx) tx = max_tx;
+                                        const uint8_t ta = tex_row[tx];
+                                        if (ta == 0u) continue;
+                                        const uint32_t alpha = (a0 == 255u) ? static_cast<uint32_t>(ta) : mul255(a0, ta);
+                                        if (alpha == 255u) {
+                                            dst[0] = r0;
+                                            dst[1] = g0;
+                                            dst[2] = b0;
+                                        } else if (alpha > 0u) {
+                                            dst[0] = blendByte(dst[0], r0, alpha);
+                                            dst[1] = blendByte(dst[1], g0, alpha);
+                                            dst[2] = blendByte(dst[2], b0, alpha);
+                                        }
+                                    }
+                                }
+                                ei += 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                const ImDrawVert& v0 = vtx_buf[i0];
+                const ImDrawVert& v1 = vtx_buf[i1];
+                const ImDrawVert& v2 = vtx_buf[i2];
 
                 float area = edgeFn(v0.pos.x, v0.pos.y, v1.pos.x, v1.pos.y, v2.pos.x, v2.pos.y);
                 if (area == 0.0f) continue;
@@ -807,9 +1039,9 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                 const bool same_uv = (p0->uv.x == p1->uv.x && p0->uv.x == p2->uv.x &&
                                       p0->uv.y == p1->uv.y && p0->uv.y == p2->uv.y);
                 uint32_t const_tex_a = 255u;
-                if (same_uv && g_font_alpha && g_font_w > 0 && g_font_h > 0) {
-                    int tx = std::clamp(static_cast<int>(p0->uv.x * static_cast<float>(g_font_w)), 0, g_font_w - 1);
-                    int ty = std::clamp(static_cast<int>(p0->uv.y * static_cast<float>(g_font_h)), 0, g_font_h - 1);
+                if (same_uv && has_tex) {
+                    int tx = std::clamp(static_cast<int>(p0->uv.x * fw), 0, g_font_w - 1);
+                    int ty = std::clamp(static_cast<int>(p0->uv.y * fh), 0, g_font_h - 1);
                     const_tex_a = g_font_alpha[ty * g_font_w + tx];
                     if (const_tex_a == 0) continue;
                 }
@@ -828,9 +1060,8 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                 float w2_row = edgeFn(p0->pos.x, p0->pos.y, p1->pos.x, p1->pos.y, start_px, start_py);
 
                 if (same_uv) {
-                    const uint32_t alpha = (static_cast<uint32_t>(a0) * const_tex_a + 127u) / 255u;
+                    const uint32_t alpha = mul255(a0, const_tex_a);
                     if (alpha == 0) continue;
-                    const uint32_t ia = 255u - alpha;
                     for (int y = min_y; y <= max_y; ++y) {
                         float w0 = w0_row;
                         float w1 = w1_row;
@@ -843,9 +1074,9 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                                     dst[1] = g0;
                                     dst[2] = b0;
                                 } else {
-                                    dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
-                                    dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
-                                    dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                                    dst[0] = blendByte(dst[0], r0, alpha);
+                                    dst[1] = blendByte(dst[1], g0, alpha);
+                                    dst[2] = blendByte(dst[2], b0, alpha);
                                 }
                             }
                             w0 += dy12;
@@ -857,9 +1088,6 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                         w2_row -= dx01;
                     }
                 } else {
-                    const bool has_tex = (g_font_alpha && g_font_w > 0 && g_font_h > 0);
-                    const float fw = static_cast<float>(g_font_w);
-                    const float fh = static_cast<float>(g_font_h);
                     for (int y = min_y; y <= max_y; ++y) {
                         float w0 = w0_row;
                         float w1 = w1_row;
@@ -876,17 +1104,16 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
                                     const float v = l0 * p0->uv.y + l1 * p1->uv.y + l2 * p2->uv.y;
                                     const int tx = std::clamp(static_cast<int>(u * fw), 0, g_font_w - 1);
                                     const int ty = std::clamp(static_cast<int>(v * fh), 0, g_font_h - 1);
-                                    alpha = (alpha * g_font_alpha[ty * g_font_w + tx] + 127u) / 255u;
+                                    alpha = mul255(alpha, g_font_alpha[ty * g_font_w + tx]);
                                 }
                                 if (alpha == 255u) {
                                     dst[0] = r0;
                                     dst[1] = g0;
                                     dst[2] = b0;
                                 } else if (alpha > 0u) {
-                                    const uint32_t ia = 255u - alpha;
-                                    dst[0] = static_cast<uint8_t>((dst[0] * ia + r0 * alpha + 127u) / 255u);
-                                    dst[1] = static_cast<uint8_t>((dst[1] * ia + g0 * alpha + 127u) / 255u);
-                                    dst[2] = static_cast<uint8_t>((dst[2] * ia + b0 * alpha + 127u) / 255u);
+                                    dst[0] = blendByte(dst[0], r0, alpha);
+                                    dst[1] = blendByte(dst[1], g0, alpha);
+                                    dst[2] = blendByte(dst[2], b0, alpha);
                                 }
                             }
                             w0 += dy12;
@@ -906,10 +1133,10 @@ void rasterizeDrawData(const ImDrawData* dd, uint8_t* rgb, int w, int h) {
 void applyCompactCetTheme(float scale = 1.0f) {
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding    = 6.0f * scale;
-    st.ChildRounding     = 4.0f * scale;
-    st.FrameRounding     = 4.0f * scale;
-    st.GrabRounding      = 4.0f * scale;
+    st.WindowRounding    = 0.0f;
+    st.ChildRounding     = 0.0f;
+    st.FrameRounding     = 0.0f;
+    st.GrabRounding      = 0.0f;
     st.WindowPadding     = ImVec2(10.0f * scale, 10.0f * scale);
     st.FramePadding      = ImVec2(8.0f * scale, 5.0f * scale);
     st.ItemSpacing       = ImVec2(8.0f * scale, 7.0f * scale);
@@ -919,9 +1146,9 @@ void applyCompactCetTheme(float scale = 1.0f) {
     st.ChildBorderSize   = 1.0f;
 
     ImVec4* c = st.Colors;
-    c[ImGuiCol_WindowBg]         = ImVec4(0.06f, 0.07f, 0.09f, 0.96f);
-    c[ImGuiCol_ChildBg]          = ImVec4(0.08f, 0.09f, 0.12f, 0.95f);
-    c[ImGuiCol_Border]           = ImVec4(0.22f, 0.26f, 0.34f, 0.90f);
+    c[ImGuiCol_WindowBg]         = ImVec4(0.06f, 0.07f, 0.09f, 1.00f);
+    c[ImGuiCol_ChildBg]          = ImVec4(0.08f, 0.09f, 0.12f, 1.00f);
+    c[ImGuiCol_Border]           = ImVec4(0.22f, 0.26f, 0.34f, 1.00f);
     c[ImGuiCol_TitleBg]          = ImVec4(0.09f, 0.12f, 0.18f, 1.00f);
     c[ImGuiCol_TitleBgActive]    = ImVec4(0.11f, 0.20f, 0.34f, 1.00f);
     c[ImGuiCol_FrameBg]          = ImVec4(0.13f, 0.16f, 0.22f, 1.00f);
@@ -1207,6 +1434,8 @@ void hostBeginFrame(const OunceFrameInfo& frame_info,
             if (next_open) {
                 g_focus_body = false;
                 g_want_pane_focus = true;
+                g_pending_left_exit = false;
+                g_swallow_nav_mask = g_buttons & kValidComboMask;
                 g_drag_accum_x = 0.0f;
                 g_drag_accum_y = 0.0f;
                 g_dragging_hub = false;
@@ -1606,34 +1835,48 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
         io.AddMouseButtonEvent(2, false);
     }
 
+    // Clear any swallowed nav bits once the user releases those buttons.
+    g_swallow_nav_mask &= g_buttons;
+
     // Explicit 2-pane focus crossing for CET 2-Pane Hub:
-    //   - Sidebar + D-Pad Right -> jump focus directly INTO the active tab body.
-    //   - Tab Body + D-Pad Left -> let ImGui move left across any horizontal buttons;
-    //     if already at the leftmost item (NavId unchanged), pop focus BACK OUT to sidebar.
-    bool swallow_right = false;
-    bool check_left_exit = false;
-    ImGuiID pre_nav_id = 0;
+    //   - Sidebar + D-Pad Right -> jump focus directly INTO the active tab body,
+    //     swallowing Right until released so it never double-presses on frame 2.
+    //   - Tab Body + D-Pad Left -> let ImGui resolve NavMoveRequest (applies on next
+    //     NewFrame); if NavId didn't move, pop focus BACK OUT to sidebar.
     if (g_rebind_state == 0 && !g_imgui_wants_b) {
         if (!g_focus_body && (g_buttons_pressed & OUNCE_BTN_RIGHT)) {
             g_focus_body = true;
             g_want_pane_focus = true;
-            swallow_right = true;
+            g_pending_left_exit = false;
+            g_swallow_nav_mask |= OUNCE_BTN_RIGHT;
         } else if (g_focus_body && (g_buttons_pressed & OUNCE_BTN_LEFT)) {
-            check_left_exit = true;
+            g_pending_left_exit = true;
+            g_left_pre_nav_id = 0;
             if (ImGuiContext* ig = ImGui::GetCurrentContext())
-                pre_nav_id = ig->NavId;
+                g_left_pre_nav_id = ig->NavId;
         }
     }
 
-    const uint64_t nav_btns = (g_rebind_state == 0) ? g_buttons : 0ULL;
+    const uint64_t nav_btns = (g_rebind_state == 0) ? (g_buttons & ~g_swallow_nav_mask) : 0ULL;
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (nav_btns & OUNCE_BTN_UP)    != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadDown,  (nav_btns & OUNCE_BTN_DOWN)  != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadLeft,  (nav_btns & OUNCE_BTN_LEFT)  != 0);
-    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, !swallow_right && ((nav_btns & OUNCE_BTN_RIGHT) != 0));
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (nav_btns & OUNCE_BTN_RIGHT) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadFaceDown,  (nav_btns & OUNCE_BTN_A)     != 0);
     io.AddKeyEvent(ImGuiKey_GamepadFaceRight, g_imgui_wants_b && ((nav_btns & OUNCE_BTN_B) != 0));
 
     ImGui::NewFrame();
+
+    // Check deferred D-Pad Left exit after NewFrame() has applied last frame's NavMoveRequest.
+    if (g_pending_left_exit && !(g_buttons_pressed & OUNCE_BTN_LEFT)) {
+        g_pending_left_exit = false;
+        ImGuiContext* ig = ImGui::GetCurrentContext();
+        if (g_focus_body && (!ig || ig->NavId == g_left_pre_nav_id || ig->NavId == 0)) {
+            g_focus_body = false;
+            g_want_pane_focus = true;
+            g_swallow_nav_mask |= OUNCE_BTN_LEFT;
+        }
+    }
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(render_w), static_cast<float>(render_h)), ImGuiCond_Always);
@@ -1678,6 +1921,7 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
     ImGui::TextDisabled("MODULES (%d)", n_menu);
     ImGui::Separator();
     int focused_sidebar_slot = -1;
+    bool entered_body_by_select = false;
     for (int i = 0; i < n_menu; ++i) {
         const EntrySlot& s = g_entries[slots[i]];
         const bool is_sel = (slots[i] == g_selected_slot);
@@ -1685,6 +1929,9 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
             g_selected_slot = slots[i];
             g_focus_body = true;
             g_want_pane_focus = true;
+            g_pending_left_exit = false;
+            g_swallow_nav_mask |= OUNCE_BTN_A;
+            entered_body_by_select = true;
         }
         if (ImGui::IsItemFocused()) {
             focused_sidebar_slot = slots[i];
@@ -1701,7 +1948,7 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
     ImGui::SameLine();
 
     // Right Pane: Active Module Tab Body
-    const bool focus_body = (g_want_pane_focus && g_focus_body);
+    const bool focus_body = (g_want_pane_focus && g_focus_body && !entered_body_by_select);
     if (focus_body)
         g_want_pane_focus = false;
     ImGui::PushStyleColor(ImGuiCol_Border, g_focus_body ? active_border : inactive_border);
@@ -1790,16 +2037,6 @@ bool hostRenderHub(uint8_t* out_rgb, int* out_w, int* out_h,
                       ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 
     ImGui::Render();
-
-    // If user pressed D-Pad Left inside the tab body and ImGui had no item to the left,
-    // immediately pop focus back out to the module sidebar!
-    if (check_left_exit) {
-        ImGuiContext* ig = ImGui::GetCurrentContext();
-        if (!ig || ig->NavId == pre_nav_id || ig->NavId == 0) {
-            g_focus_body = false;
-            g_want_pane_focus = true;
-        }
-    }
     rasterizeDrawData(ImGui::GetDrawData(), out_rgb, render_w, render_h);
     if (out_w)     *out_w     = render_w;
     if (out_h)     *out_h     = render_h;
@@ -1816,7 +2053,8 @@ const OunceOverlayApi* hostGetApi() {
 
 extern "C" __attribute__((visibility("default")))
 const OunceOverlayApi* ounceOverlayGetApi(uint32_t abi_version) {
-    if (abi_version != OUNCE_OVERLAY_ABI_VERSION)
+    if (abi_version < OUNCE_OVERLAY_ABI_MIN_VERSION ||
+        abi_version > OUNCE_OVERLAY_ABI_VERSION)
         return nullptr;
     return ounce_overlay::hostGetApi();
 }

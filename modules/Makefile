@@ -24,7 +24,8 @@ SDK_OBJS := $(OUT)/crt0.o $(OUT)/module_entry.o
 
 .PHONY: all clean
 
-all: $(OUT)/mangohud-overlay.nso $(OUT)/sample_mod.nso $(OUT)/cheatengine.nso
+all: $(OUT)/mangohud-overlay.nso $(OUT)/sample_mod.nso $(OUT)/cheatengine.nso \
+     $(OUT)/sysctrl.nso $(OUT)/gametweaks.nso
 
 $(OUT):
 	mkdir -p $@
@@ -63,6 +64,50 @@ $(OUT)/cheatengine.elf: $(SDK_OBJS) $(OUT)/cheatengine_mod.o sdk/module.ld
 	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(OUT)/cheatengine_mod.o -lgcc -o $@
 
 $(OUT)/cheatengine.nso: $(OUT)/cheatengine.elf
+	$(ELF2NSO) $< $@
+
+# --- System Control Center (clocks, thermals, brightness, plugins, power, SD logs) ---
+SYSCTRL_OBJS := $(OUT)/sysctrl_mod.o $(OUT)/sysctrl_clocks.o \
+                $(OUT)/sysctrl_system.o $(OUT)/sysctrl_sdlogs.o
+
+$(OUT)/sysctrl_mod.o: sysctrl/sysctrl_mod.cpp sysctrl/sysctrl_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/sysctrl_clocks.o: sysctrl/tab_clocks.cpp sysctrl/sysctrl_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/sysctrl_system.o: sysctrl/tab_system.cpp sysctrl/sysctrl_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/sysctrl_sdlogs.o: sysctrl/tab_sdlogs.cpp sysctrl/sysctrl_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/sysctrl.elf: $(SDK_OBJS) $(SYSCTRL_OBJS) sdk/module.ld
+	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(SYSCTRL_OBJS) -lgcc -o $@
+
+$(OUT)/sysctrl.nso: $(OUT)/sysctrl.elf
+	$(ELF2NSO) $< $@
+
+# --- Game Tweaks (FPS cap, present interval, display crop, per-game patches) ---
+GAMETWEAKS_OBJS := $(OUT)/gametweaks_mod.o $(OUT)/gametweaks_fps.o \
+                   $(OUT)/gametweaks_display.o $(OUT)/gametweaks_patches.o
+
+$(OUT)/gametweaks_mod.o: gametweaks/gametweaks_mod.cpp gametweaks/gametweaks_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/gametweaks_fps.o: gametweaks/tab_fps.cpp gametweaks/gametweaks_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/gametweaks_display.o: gametweaks/tab_display.cpp gametweaks/gametweaks_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/gametweaks_patches.o: gametweaks/tab_patches.cpp gametweaks/gametweaks_state.hpp ../include/libinject.h ../include/ounce_overlay.h | $(OUT)
+	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/gametweaks.elf: $(SDK_OBJS) $(GAMETWEAKS_OBJS) sdk/module.ld
+	$(PREFIX)gcc $(LDFLAGS) $(SDK_OBJS) $(GAMETWEAKS_OBJS) -lgcc -o $@
+
+$(OUT)/gametweaks.nso: $(OUT)/gametweaks.elf
 	$(ELF2NSO) $< $@
 
 clean:

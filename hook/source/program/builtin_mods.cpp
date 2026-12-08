@@ -2,6 +2,7 @@
 #include "builtin_mods.hpp"
 #include "overlay_host.hpp"
 #if defined(__SWITCH2__)
+#include "nvn_hud.hpp"
 #include "../lib/kaihen/mangohud_client.h"
 #include "../lib/kaihen/ovlloader_client.h"
 #endif
@@ -79,53 +80,64 @@ void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
 
 #if defined(__SWITCH2__)
     api->ui.spacing();
-    api->ui.text_colored(0.45f, 0.78f, 1.0f, 1.0f, "Tesla / .ovl Overlays (nx-ovlloader)");
-    api->ui.text_disabled("Hotkey: L + D-Down + R-Stick  |  Path: sdmc:/switch/.overlays/");
+    api->ui.text_colored(0.45f, 0.78f, 1.0f, 1.0f, "Ultrahand Native (Switch 2 / libtesla-ounce)");
+    api->ui.text_disabled("Hotkey: D-Right + ZR  |  Hosted in libinject-plugin.nso");
     if (!ovlloaderClientIsConnected()) {
-        api->ui.text_colored(0.95f, 0.65f, 0.25f, 1.0f, "Status: nx-ovlloader plugin not connected");
-        if (api->ui.small_button("Connect nx-ovlloader")) {
-            if (ovlloaderClientConnect() == 0)
-                api->sys.log("ovlloader", "Connected to nx-ovlloader plugin");
-            else
-                api->sys.log("ovlloader", "Failed to connect (check /kaihen/plugins/nx-ovlloader.nso)");
+        api->ui.text_colored(0.95f, 0.65f, 0.25f, 1.0f, "Status: libinject-plugin not connected");
+        if (api->ui.button("Connect & Open Ultrahand", 0.0f, 0.0f)) {
+            if (ovlloaderClientConnect() == 0) {
+                uint32_t active = 0;
+                ovlloaderClientSetVisible(1, &active);
+                mangohud::nvnHudNotifyOverlayVisible(true);
+                hostSetOverlayOpen(false);
+            } else {
+                api->sys.log("ultrahand", "Failed to connect to libinject-plugin.nso");
+            }
+        }
+        api->ui.same_line(0.0f, 8.0f);
+        if (api->ui.small_button("Restart Plugin")) {
+            const uint32_t rrc = ovlloaderClientRestartPlugin();
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "Restart libinject-plugin requested (rc=0x%x)", rrc);
+            api->sys.log("ultrahand", msg);
         }
     } else {
-        OvlInputState in{};
-        OvlDisplayState st{};
-        const bool ok = (ovlloaderClientGetState(&in, &st) == 0);
-        if (ok) {
-            api->ui.text("Status: Connected  |  Loaded: %s  |  Frames: %u",
-                         (st.ovl_loaded && st.current_ovl[0]) ? st.current_ovl : "(none)",
-                         st.frame_seq);
+        static OvlDisplayState s_cached_ovl_st{};
+        static bool            s_cached_ovl_ok = false;
+        static uint32_t        s_ovl_ui_poll   = 0;
+        if ((s_ovl_ui_poll++ % 30u) == 0u) {
+            OvlInputState in{};
+            s_cached_ovl_ok = (ovlloaderClientGetState(&in, &s_cached_ovl_st) == 0);
+            if (!s_cached_ovl_ok)
+                ovlloaderClientDisconnect();
+        }
+        if (s_cached_ovl_ok) {
+            api->ui.text("Status: Connected  |  State: %s  |  Frames: %u",
+                         s_cached_ovl_st.active ? "Visible" : (s_cached_ovl_st.ovl_loaded ? "Ready (Hidden)" : "Idle"),
+                         s_cached_ovl_st.frame_seq);
         } else {
-            api->ui.text("Status: Connected");
+            api->ui.text("Status: Connected (reconnecting...)");
         }
 
-        if (api->ui.small_button("Open Overlay")) {
+        if (api->ui.button("Open Ultrahand", 0.0f, 0.0f)) {
             uint32_t active = 0;
             ovlloaderClientSetVisible(1, &active);
+            mangohud::nvnHudNotifyOverlayVisible(true);
+            api->sys.log("ultrahand", "Opening native Switch 2 Ultrahand");
             hostSetOverlayOpen(false);
         }
         api->ui.same_line(0.0f, 8.0f);
-        if (api->ui.small_button("Hide Overlay")) {
+        if (api->ui.small_button("Hide")) {
             uint32_t active = 0;
             ovlloaderClientSetVisible(0, &active);
-        }
-
-        if (api->ui.small_button("Launch Ultrahand (ovlmenu.ovl)")) {
-            ovlloaderClientLaunchOverlay("sdmc:/switch/.overlays/ovlmenu.ovl");
-            uint32_t active = 0;
-            ovlloaderClientSetVisible(1, &active);
-            api->sys.log("ovlloader", "Launching ovlmenu.ovl");
-            hostSetOverlayOpen(false);
+            mangohud::nvnHudNotifyOverlayVisible(false);
         }
         api->ui.same_line(0.0f, 8.0f);
-        if (api->ui.small_button("Launch Tesla Menu")) {
-            ovlloaderClientLaunchOverlay("sdmc:/switch/.overlays/tesla-menu.ovl");
-            uint32_t active = 0;
-            ovlloaderClientSetVisible(1, &active);
-            api->sys.log("ovlloader", "Launching tesla-menu.ovl");
-            hostSetOverlayOpen(false);
+        if (api->ui.small_button("Restart Plugin")) {
+            const uint32_t rrc = ovlloaderClientRestartPlugin();
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "Restart libinject-plugin requested (rc=0x%x)", rrc);
+            api->sys.log("ultrahand", msg);
         }
     }
 #endif

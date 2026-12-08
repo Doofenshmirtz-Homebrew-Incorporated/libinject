@@ -7,14 +7,22 @@
 #include <switch/nvidia/graphic_buffer.h>
 #include <switch/nvidia/ioctl.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+extern "C" void ovlLogLine(const char* line);
 
 namespace ovlloader {
 
 namespace {
 
+inline void virtLog(const char* line) {
+    ovlLogLine(line);
+}
+
 constexpr size_t kVirtThreadStack = 0x10000;
-constexpr int    kVirtThreadPrio  = 0x2a;
+constexpr int    kVirtThreadPrio  = 0x32;
 constexpr size_t kTlsMsgSize      = 0x100;
 
 constexpr u32 kCmifControl_QueryPointerBufferSize = 3;
@@ -165,17 +173,42 @@ bool finalizeParcel(u8* out_parcel, size_t out_cap, const u8* payload, size_t pa
     return true;
 }
 
-// Temporary linear conversion buffer for block-linear deswizzling (448*720*4 = 1.23 MiB).
-alignas(16) u8 g_deswizzle_tmp[OVLLOADER_FB_MAX_PIXELS * 4u];
+bool writeNativeWindowParcel(const HipcParsedRequest& hipc, u64* out_len) {
+    *out_len = 0;
+    u8* recv = nullptr;
+    size_t recv_sz = 0;
+    if (!getRecvBuf(hipc, &recv, &recv_sz))
+        return false;
+    struct NativeWindowPayload {
+        u32 magic;       // 2
+        u32 process_id;  // 0
+        u32 binder_id;   // 1
+        u32 unk[3];      // 0
+        char str[8];     // "dispdrv\0"
+        u32 pad[2];      // 0
+    } nw{};
+    nw.magic     = 2;
+    nw.binder_id = 1;
+    std::memcpy(nw.str, "dispdrv", 8);
+    size_t total = 0;
+    if (!finalizeParcel(recv, recv_sz, reinterpret_cast<const u8*>(&nw), sizeof(nw), &total))
+        return false;
+    *out_len = total;
+    return true;
+}
+
+// Temporary linear conversion buffer for block-linear deswizzling (448*720*4 = 1.23 MiB),
+// allocated lazily on first QUEUE_BUFFER to keep idle boot footprint minimal.
+u8* g_deswizzle_tmp = nullptr;
 
 } // namespace
 
-Result SmVirtualizer::start(VirtualFramebuffer* fb, Handle upstream_sm, Handle* out_sm_client) {
-    if (!fb || !out_sm_client)
+Result SmVirtualizer::start(VirtualFramebuffer* fb, Handle upstream_sm, VirtServiceHandles* out_handles) {
+    if (!fb || !out_handles)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     m_fb = fb;
     m_upstream_sm = upstream_sm;
-    *out_sm_client = INVALID_HANDLE;
+    *out_handles = {};
 
     for (auto& s : m_sessions) { s.handle = INVALID_HANDLE; s.kind = VirtSessionKind::None; }
     for (auto& e : m_nvmaps)   e = {};
@@ -204,22 +237,43 @@ Result SmVirtualizer::start(VirtualFramebuffer* fb, Handle upstream_sm, Handle* 
     }
     svcSignalEvent(m_vsync_evt_w);
 
-    Handle sm_client = INVALID_HANDLE;
-    if (!addSession(VirtSessionKind::SmProxy, &sm_client)) {
+    VirtServiceHandles vh{};
+    if (!addSession(VirtSessionKind::SmProxy, &vh.sm_proxy) ||
+        !addSession(VirtSessionKind::ViManager, &vh.vi_mgr) ||
+        !addSession(VirtSessionKind::NvDrv, &vh.nvdrv) ||
+        !addSession(VirtSessionKind::Hid, &vh.hid) ||
+        !addSession(VirtSessionKind::HidSys, &vh.hidsys) ||
+        !addSession(VirtSessionKind::PlUser, &vh.pl_user) ||
+        !addSession(VirtSessionKind::FatalTrap, &vh.fatal)) {
+        if (vh.sm_proxy != INVALID_HANDLE) svcCloseHandle(vh.sm_proxy);
+        if (vh.vi_mgr   != INVALID_HANDLE) svcCloseHandle(vh.vi_mgr);
+        if (vh.nvdrv    != INVALID_HANDLE) svcCloseHandle(vh.nvdrv);
+        if (vh.hid      != INVALID_HANDLE) svcCloseHandle(vh.hid);
+        if (vh.hidsys   != INVALID_HANDLE) svcCloseHandle(vh.hidsys);
+        if (vh.pl_user  != INVALID_HANDLE) svcCloseHandle(vh.pl_user);
+        if (vh.fatal    != INVALID_HANDLE) svcCloseHandle(vh.fatal);
         stop();
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
 
     rc = threadCreate(&m_thread, threadEntry, this, nullptr, kVirtThreadStack, kVirtThreadPrio, -2);
     if (R_FAILED(rc)) {
-        svcCloseHandle(sm_client);
+        svcCloseHandle(vh.sm_proxy);
+        svcCloseHandle(vh.vi_mgr);
+        svcCloseHandle(vh.nvdrv);
+        svcCloseHandle(vh.hidsys);
+        svcCloseHandle(vh.pl_user);
         stop();
         return rc;
     }
     rc = threadStart(&m_thread);
     if (R_FAILED(rc)) {
         threadClose(&m_thread);
-        svcCloseHandle(sm_client);
+        svcCloseHandle(vh.sm_proxy);
+        svcCloseHandle(vh.vi_mgr);
+        svcCloseHandle(vh.nvdrv);
+        svcCloseHandle(vh.hidsys);
+        svcCloseHandle(vh.pl_user);
         stop();
         return rc;
     }
@@ -232,16 +286,112 @@ Result SmVirtualizer::start(VirtualFramebuffer* fb, Handle upstream_sm, Handle* 
     }
 
     m_started = true;
-    *out_sm_client = sm_client;
+    *out_handles = vh;
     return 0;
 }
 
 void SmVirtualizer::vsyncThreadEntry(void* arg) {
     auto* self = static_cast<SmVirtualizer*>(arg);
-    // 60 Hz pacing (~16.67 ms) so libtesla/libultrahand waitForVSync() never spins.
+    // 60 Hz pacing (~16.67 ms) so libtesla/libultrahand waitForVSync() never spins,
+    // and feed VirtualFramebuffer::getInput() into our virtual HidSharedMemory.
     while (svcWaitSynchronizationSingle(self->m_stop_read, 16666667ULL) == KERNELRESULT(TimedOut)) {
+        self->updateVirtualHidShmem();
         svcSignalEvent(self->m_vsync_evt_w);
     }
+}
+
+void SmVirtualizer::initVirtualHidShmem() {
+    if (m_hid_shmem_handle != INVALID_HANDLE)
+        return;
+    // Note: mig NPDM does not permit svcCreateSharedMemory (SVC 0x50).
+    // Borrow real hid's SharedMemory handle via libinject-plugin's already-open
+    // hid session (or upstream SM) while virtualizing all hid setup commands
+    // (ActivateTouchScreen / ActivateNpad / SetSupportedNpad*) as no-op success
+    // so padConfigureInput() never conflicts or aborts.
+    auto tryAcquireFromHid = [&](Service* hid_s) -> bool {
+        if (!hid_s || !serviceIsActive(hid_s))
+            return false;
+        u64 aruid = 0;
+        Handle ar_h = INVALID_HANDLE;
+        if (R_SUCCEEDED(serviceDispatchIn(hid_s, 0, aruid,
+                .in_send_pid = true,
+                .out_handle_attrs = { SfOutHandleAttr_HipcMove },
+                .out_handles = &ar_h)) && ar_h != INVALID_HANDLE) {
+            Service ar_s{};
+            serviceCreate(&ar_s, ar_h);
+            Handle sh_h = INVALID_HANDLE;
+            const Result rc = serviceDispatch(&ar_s, 0,
+                .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+                .out_handles = &sh_h);
+            serviceClose(&ar_s);
+            if (R_SUCCEEDED(rc) && sh_h != INVALID_HANDLE) {
+                m_hid_shmem_handle = sh_h;
+                virtLog("hid: borrowed real shmem OK\n");
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (tryAcquireFromHid(hidGetServiceSession()))
+        return;
+
+    if (m_upstream_sm != INVALID_HANDLE) {
+        Service up{};
+        serviceCreate(&up, m_upstream_sm);
+        up.own_handle = false;
+        const SmServiceName sn = smEncodeName("hid");
+        Handle hid_h = INVALID_HANDLE;
+        if (R_SUCCEEDED(serviceDispatchIn(&up, 1, sn,
+                .out_handle_attrs = { SfOutHandleAttr_HipcMove },
+                .out_handles = &hid_h)) && hid_h != INVALID_HANDLE) {
+            Service hid_s{};
+            serviceCreate(&hid_s, hid_h);
+            (void)tryAcquireFromHid(&hid_s);
+            serviceClose(&hid_s);
+        }
+    }
+    if (m_hid_shmem_handle == INVALID_HANDLE)
+        virtLog("hid: borrow shmem FAILED\n");
+}
+
+void SmVirtualizer::updateVirtualHidShmem() {
+    if (!m_hid_shmem_owned || !m_fb)
+        return;
+    auto* mem = static_cast<HidSharedMemory*>(shmemGetAddr(&m_hid_shmem));
+    if (!mem)
+        return;
+    OvlInputState in{};
+    m_fb->getInput(&in);
+    if (in.toggle_requested)
+        m_combo_pulse_frames = 4;
+
+    u64 btns = in.buttons;
+    if (m_combo_pulse_frames > 0) {
+        --m_combo_pulse_frames;
+        // Inject default Tesla/Ultrahand combo (L + D-Down + R-Stick) so D-Right + ZR
+        // opens overlays automatically without needing config.ini edits.
+        btns |= HidNpadButton_L | HidNpadButton_Down | HidNpadButton_StickR;
+    }
+
+    const u64 seq = ++m_hid_sample_num;
+    const u64 slot = seq % 17u;
+    auto pushLifo = [&](HidNpadCommonLifo& lifo) {
+        auto& st = lifo.storage[slot];
+        st.state.sampling_number = seq;
+        st.state.buttons = btns;
+        st.state.analog_stick_l.x = in.lstick_x;
+        st.state.analog_stick_l.y = in.lstick_y;
+        st.state.analog_stick_r.x = in.rstick_x;
+        st.state.analog_stick_r.y = in.rstick_y;
+        st.state.attributes = HidNpadAttribute_IsConnected;
+        __atomic_store_n(&st.sampling_number, seq, __ATOMIC_RELEASE);
+        __atomic_store_n(&lifo.header.tail, slot, __ATOMIC_RELEASE);
+        if (lifo.header.count < 17)
+            __atomic_store_n(&lifo.header.count, lifo.header.count + 1, __ATOMIC_RELEASE);
+    };
+    pushLifo(mem->npad.entries[0].internal_state.full_key_lifo);
+    pushLifo(mem->npad.entries[8].internal_state.handheld_lifo);
 }
 
 void SmVirtualizer::ensureRealNvDrv() {
@@ -269,6 +419,41 @@ void SmVirtualizer::ensureRealNvDrv() {
     serviceClose(&m_real_nvdrv);
 }
 
+void SmVirtualizer::ensureRealPl() {
+    if (m_real_pl_ready || m_upstream_sm == INVALID_HANDLE)
+        return;
+    Service up{};
+    serviceCreate(&up, m_upstream_sm);
+    up.own_handle = false;
+    const SmServiceName sn = smEncodeName("pl:u");
+    Handle h = INVALID_HANDLE;
+    if (R_SUCCEEDED(serviceDispatchIn(&up, 1, sn,
+            .out_handle_attrs = { SfOutHandleAttr_HipcMove },
+            .out_handles = &h)) && h != INVALID_HANDLE) {
+        serviceCreate(&m_real_pl, h);
+        m_real_pl_ready = true;
+    }
+}
+
+u32 SmVirtualizer::queryRealPlShmemSize() {
+    ensureRealPl();
+    if (!m_real_pl_ready)
+        return 0;
+    if (m_pl_shmem_handle == INVALID_HANDLE) {
+        u32 shmem_sz = 0;
+        Handle h = INVALID_HANDLE;
+        const Result rc = serviceDispatchOut(&m_real_pl, 2000, shmem_sz,
+            .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+            .out_handles = &h,
+        );
+        if (R_SUCCEEDED(rc) && h != INVALID_HANDLE) {
+            m_pl_shmem_handle = h;
+            m_pl_shmem_size   = shmem_sz;
+        }
+    }
+    return m_pl_shmem_size;
+}
+
 void SmVirtualizer::stop() {
     if (m_started) {
         svcSignalEvent(m_stop_write);
@@ -287,6 +472,22 @@ void SmVirtualizer::stop() {
         serviceClose(&m_real_nvdrv);
         tmemClose(&m_real_nvdrv_tmem);
         m_real_nvdrv_ready = false;
+    }
+    if (m_hid_shmem_owned) {
+        shmemClose(&m_hid_shmem);
+        m_hid_shmem_owned = false;
+        m_hid_shmem_handle = INVALID_HANDLE;
+    } else if (m_hid_shmem_handle != INVALID_HANDLE) {
+        svcCloseHandle(m_hid_shmem_handle);
+        m_hid_shmem_handle = INVALID_HANDLE;
+    }
+    if (m_pl_shmem_handle != INVALID_HANDLE) {
+        svcCloseHandle(m_pl_shmem_handle);
+        m_pl_shmem_handle = INVALID_HANDLE;
+    }
+    if (m_real_pl_ready) {
+        serviceClose(&m_real_pl);
+        m_real_pl_ready = false;
     }
     if (m_vsync_evt_w != INVALID_HANDLE)      { svcCloseHandle(m_vsync_evt_w);      m_vsync_evt_w = INVALID_HANDLE; }
     if (m_vsync_evt_r != INVALID_HANDLE)      { svcCloseHandle(m_vsync_evt_r);      m_vsync_evt_r = INVALID_HANDLE; }
@@ -348,8 +549,11 @@ void SmVirtualizer::runLoop() {
         const Result rc = svcReplyAndReceive(&idx, wait_h, count, INVALID_HANDLE, UINT64_MAX);
         if (idx == 0 && R_SUCCEEDED(rc))
             break; // Stop event signaled
-        if (idx <= 0 || idx >= count)
+        if (idx <= 0 || idx >= count) {
+            if (R_FAILED(rc) && rc != KERNELRESULT(TimedOut))
+                svcSleepThread(10000000ULL); // Never spin 100% CPU on unexpected kernel error
             continue;
+        }
 
         const int slot = slot_map[idx];
         if (rc == KERNELRESULT(ConnectionClosed)) {
@@ -367,6 +571,8 @@ void SmVirtualizer::serveRequest(int slot) {
     void* tls = armGetTls();
     const HipcParsedRequest h = hipcParseRequest(tls);
     if (h.meta.type == CmifCommandType_Close) {
+        if (m_sessions[slot].kind == VirtSessionKind::PlUser)
+            virtLog("pl: Close\n");
         closeSlot(slot);
         return;
     }
@@ -389,13 +595,52 @@ void SmVirtualizer::serveRequest(int slot) {
     case VirtSessionKind::ViMgrDisplay: handleViMgrDisplay(slot); break;
     case VirtSessionKind::ViBinder:     handleViBinder(slot);     break;
     case VirtSessionKind::NvDrv:        handleNvDrv(slot);        break;
+    case VirtSessionKind::Hid:          handleHid(slot);          break;
+    case VirtSessionKind::HidAppletRes: handleHidAppletRes(slot); break;
     case VirtSessionKind::HidSys:       handleHidSys(slot);       break;
+    case VirtSessionKind::PlUser:       handlePlUser(slot);       break;
+    case VirtSessionKind::FatalTrap:    handleFatalTrap(slot);    break;
     default:
         closeReqHandles(m.hipc);
         writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_NotFound), nullptr, 0);
         sendReply(m_sessions[slot].handle);
         break;
     }
+}
+
+static void smLogLine(const char* line) {
+    FsFileSystem sdmc{};
+    if (R_FAILED(fsOpenSdCardFileSystem(&sdmc)))
+        return;
+    fsFsCreateDirectory(&sdmc, "/kaihen/logs");
+    fsFsCreateFile(&sdmc, "/kaihen/logs/nx-ovlloader.log", 0, 0);
+    FsFile f{};
+    if (R_SUCCEEDED(fsFsOpenFile(&sdmc, "/kaihen/logs/nx-ovlloader.log",
+                                 FsOpenMode_Write | FsOpenMode_Append, &f))) {
+        s64 sz = 0;
+        fsFileGetSize(&f, &sz);
+        fsFileWrite(&f, sz, line, std::strlen(line), FsWriteOption_Flush);
+        fsFileClose(&f);
+        fsFsCommit(&sdmc);
+    }
+    fsFsClose(&sdmc);
+}
+
+void SmVirtualizer::handleFatalTrap(int slot) {
+    void* tls = armGetTls();
+    const ParsedMsg m = parseMsg(tls);
+    closeReqHandles(m.hipc);
+    u32 err = 0;
+    if (m.valid && m.data_size >= sizeof(u32))
+        std::memcpy(&err, m.data, sizeof(err));
+    char buf[128];
+    std::snprintf(buf, sizeof(buf),
+                  "[sm] trapped fatal:u cmd=%u rc=0x%08x (2%03u-%04u)\n",
+                  (unsigned)m.cmd_id, (unsigned)err,
+                  (unsigned)(err & 0x1ffu), (unsigned)((err >> 9) & 0x1fffu));
+    smLogLine(buf);
+    writeCmifReply(tls, 0, nullptr, 0);
+    sendReply(m_sessions[slot].handle);
 }
 
 void SmVirtualizer::handleSmProxy(int slot) {
@@ -430,8 +675,17 @@ void SmVirtualizer::handleSmProxy(int slot) {
                    nameEquals(req_name, "nvdrv:s") || nameEquals(req_name, "nvdrv:t")) {
             if (!addSession(VirtSessionKind::NvDrv, &out_h))
                 rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        } else if (nameEquals(req_name, "hid")) {
+            if (!addSession(VirtSessionKind::Hid, &out_h))
+                rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         } else if (nameEquals(req_name, "hid:sys")) {
             if (!addSession(VirtSessionKind::HidSys, &out_h))
+                rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        } else if (nameEquals(req_name, "pl:u") || nameEquals(req_name, "pl:s")) {
+            if (!addSession(VirtSessionKind::PlUser, &out_h))
+                rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        } else if (nameEquals(req_name, "fatal:u")) {
+            if (!addSession(VirtSessionKind::FatalTrap, &out_h))
                 rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         } else if (m_upstream_sm != INVALID_HANDLE) {
             // Forward all other services verbatim to HEN's SM proxy!
@@ -442,6 +696,16 @@ void SmVirtualizer::handleSmProxy(int slot) {
                 .out_handle_attrs = { SfOutHandleAttr_HipcMove },
                 .out_handles = &out_h,
             );
+            if (R_FAILED(rc)) {
+                char svc[9] = {};
+                std::memcpy(svc, req_name.name, 8);
+                char buf[128];
+                std::snprintf(buf, sizeof(buf),
+                              "[sm] GetServiceHandle('%.8s') failed: 0x%08x (2%03u-%04u)\n",
+                              svc, (unsigned)rc,
+                              (unsigned)(rc & 0x1ffu), (unsigned)((rc >> 9) & 0x1fffu));
+                smLogLine(buf);
+            }
         } else {
             rc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
         }
@@ -487,26 +751,31 @@ void SmVirtualizer::handleViAppDisplay(int slot) {
     }
 
     Handle move_h = INVALID_HANDLE;
+    const char* post_log = nullptr;
     switch (m.cmd_id) {
     case 100: // GetRelayService
     case 105: // GetIndirectDisplayTransactionService
         addSession(VirtSessionKind::ViBinder, &move_h);
         writeCmifReply(tls, move_h != INVALID_HANDLE ? 0 : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory),
                        nullptr, 0, move_h);
+        post_log = "vi: GetRelayService\n";
         break;
     case 101: // GetSystemDisplayService
         addSession(VirtSessionKind::ViSysDisplay, &move_h);
         writeCmifReply(tls, move_h != INVALID_HANDLE ? 0 : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory),
                        nullptr, 0, move_h);
+        post_log = "vi: GetSystemDisplayService\n";
         break;
     case 102: // GetManagerDisplayService
         addSession(VirtSessionKind::ViMgrDisplay, &move_h);
         writeCmifReply(tls, move_h != INVALID_HANDLE ? 0 : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory),
                        nullptr, 0, move_h);
+        post_log = "vi: GetManagerDisplayService\n";
         break;
     case 1010: { // OpenDisplay
         const u64 display_id = 1;
         writeCmifReply(tls, 0, &display_id, sizeof(display_id));
+        post_log = "vi: OpenDisplay\n";
         break;
     }
     case 1102: { // GetDisplayResolution
@@ -515,30 +784,22 @@ void SmVirtualizer::handleViAppDisplay(int slot) {
         break;
     }
     case 2020: { // OpenLayer -> writes NativeWindow parcel (binder_id = 1, "dispdrv")
-        u8* recv = nullptr;
-        size_t recv_sz = 0;
         u64 out_len = 0;
-        if (getRecvBuf(m.hipc, &recv, &recv_sz)) {
-            struct NativeWindowPayload {
-                u32 magic;       // 2
-                u32 process_id;  // 0
-                u32 binder_id;   // 1
-                u32 unk[3];      // 0
-                char str[8];     // "dispdrv\0"
-                u32 pad[2];      // 0
-            } nw{};
-            nw.magic     = 2;
-            nw.binder_id = 1;
-            std::memcpy(nw.str, "dispdrv", 8);
-            size_t total = 0;
-            if (finalizeParcel(recv, recv_sz, reinterpret_cast<const u8*>(&nw), sizeof(nw), &total))
-                out_len = total;
-        }
+        writeNativeWindowParcel(m.hipc, &out_len);
         writeCmifReply(tls, 0, &out_len, sizeof(out_len));
+        post_log = "vi: OpenLayer\n";
+        break;
+    }
+    case 2030: { // CreateStrayLayer (IApplicationDisplayService) -> { u64 layer_id, u64 parcel_size }
+        struct { u64 layer_id; u64 parcel_size; } out = { 1, 0 };
+        writeNativeWindowParcel(m.hipc, &out.parcel_size);
+        writeCmifReply(tls, 0, &out, sizeof(out));
+        post_log = "vi: CreateStrayLayer(2030)\n";
         break;
     }
     case 5202: { // GetDisplayVsyncEvent -> 60 Hz paced vsync event handle
         writeCmifReply(tls, 0, nullptr, 0, INVALID_HANDLE, m_vsync_evt_r);
+        post_log = "vi: GetDisplayVsyncEvent\n";
         break;
     }
     default:
@@ -547,6 +808,7 @@ void SmVirtualizer::handleViAppDisplay(int slot) {
         break;
     }
     sendReply(m_sessions[slot].handle);
+    if (post_log) virtLog(post_log);
 }
 
 void SmVirtualizer::handleViSysDisplay(int slot) {
@@ -589,6 +851,14 @@ void SmVirtualizer::handleViSysDisplay(int slot) {
             if (m_fb && m.data_size >= 1)
                 m_fb->setVisible(m.data[0] != 0);
             break;
+        case 2312: { // CreateStrayLayer (ISystemDisplayService, HOS < 7.0.0)
+            struct { u64 layer_id; u64 parcel_size; } out = { 1, 0 };
+            writeNativeWindowParcel(m.hipc, &out.parcel_size);
+            writeCmifReply(tls, 0, &out, sizeof(out));
+            sendReply(m_sessions[slot].handle);
+            virtLog("vi: CreateStrayLayer(2312)\n");
+            return;
+        }
         default:
             break;
         }
@@ -602,13 +872,21 @@ void SmVirtualizer::handleViMgrDisplay(int slot) {
     const ParsedMsg m = parseMsg(tls);
     closeReqHandles(m.hipc);
 
+    const char* post_log = nullptr;
     if (m.valid && m.cmd_id == 2010) { // CreateManagedLayer
         const u64 layer_id = 1;
         writeCmifReply(tls, 0, &layer_id, sizeof(layer_id));
+        post_log = "vi: CreateManagedLayer(2010)\n";
+    } else if (m.valid && m.cmd_id == 2012) { // CreateStrayLayer (IManagerDisplayService, HOS >= 7.0.0)
+        struct { u64 layer_id; u64 parcel_size; } out = { 1, 0 };
+        writeNativeWindowParcel(m.hipc, &out.parcel_size);
+        writeCmifReply(tls, 0, &out, sizeof(out));
+        post_log = "vi: CreateStrayLayer(2012)\n";
     } else {
         writeCmifReply(tls, 0, nullptr, 0);
     }
     sendReply(m_sessions[slot].handle);
+    if (post_log) virtLog(post_log);
 }
 
 void SmVirtualizer::handleViBinder(int slot) {
@@ -641,7 +919,17 @@ void SmVirtualizer::handleViBinder(int slot) {
             handleBinderTransact(code, in_buf, in_sz, out_buf, out_cap, &out_sz);
         }
         writeCmifReply(tls, 0, nullptr, 0);
-        break;
+        sendReply(m_sessions[slot].handle);
+        {
+            static int s_bq_logs = 0;
+            if (s_bq_logs < 12) {
+                ++s_bq_logs;
+                char bbuf[64];
+                std::snprintf(bbuf, sizeof(bbuf), "bq: code=%u out=%zu\n", (unsigned)code, out_sz);
+                virtLog(bbuf);
+            }
+        }
+        return;
     }
     case 1: // AdjustRefcount
         writeCmifReply(tls, 0, nullptr, 0);
@@ -820,6 +1108,10 @@ void SmVirtualizer::onQueueBuffer(int32_t buf_slot) {
     const uint32_t bpp = is_4444 ? 2u : 4u;
 
     if (sl.layout == static_cast<uint32_t>(NvLayout_BlockLinear)) {
+        if (!g_deswizzle_tmp)
+            g_deswizzle_tmp = static_cast<u8*>(std::malloc(OVLLOADER_FB_MAX_PIXELS * 4u));
+        if (!g_deswizzle_tmp)
+            return;
         const uint32_t cw = w > OVLLOADER_FB_MAX_W ? OVLLOADER_FB_MAX_W : w;
         const uint32_t ch = h > OVLLOADER_FB_MAX_H ? OVLLOADER_FB_MAX_H : h;
         deswizzleBlockLinear(src, g_deswizzle_tmp, cw, ch, bpp, sl.block_height_log2);
@@ -849,15 +1141,20 @@ void SmVirtualizer::handleNvDrv(int slot) {
         // Virtualize /dev/nvmap for libtesla/libultrahand framebufferCreate;
         // forward other devices (e.g. /dev/nvhost-ctrl-gpu) to real nvdrv:t/s.
         bool is_nvmap = true;
+        bool is_nvctrl = false;
         char path_str[64] = {};
         if (path_buf && path_sz > 0) {
             const size_t n = path_sz < sizeof(path_str) - 1 ? path_sz : sizeof(path_str) - 1;
             std::memcpy(path_str, path_buf, n);
             path_str[n] = '\0';
-            is_nvmap = (std::strcmp(path_str, "/dev/nvmap") == 0);
+            is_nvmap  = (std::strcmp(path_str, "/dev/nvmap") == 0);
+            is_nvctrl = (std::strcmp(path_str, "/dev/nvhost-ctrl") == 0);
         }
         if (is_nvmap) {
             const u32 resp[2] = { 100u, 0u }; // Virtual /dev/nvmap fd = 100
+            writeCmifReply(tls, 0, resp, sizeof(resp));
+        } else if (is_nvctrl) {
+            const u32 resp[2] = { 101u, 0u }; // Virtual /dev/nvhost-ctrl fd = 101 (nvFenceInit)
             writeCmifReply(tls, 0, resp, sizeof(resp));
         } else {
             ensureRealNvDrv();
@@ -986,6 +1283,53 @@ void SmVirtualizer::handleNvDrv(int slot) {
     sendReply(m_sessions[slot].handle);
 }
 
+void SmVirtualizer::handleHid(int slot) {
+    void* tls = armGetTls();
+    const ParsedMsg m = parseMsg(tls);
+    closeReqHandles(m.hipc);
+
+    if (!m.valid) {
+        writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput), nullptr, 0);
+        sendReply(m_sessions[slot].handle);
+        return;
+    }
+
+    if (m.cmd_id == 0) { // CreateAppletResource -> IAppletResource
+        Handle cli = INVALID_HANDLE;
+        if (addSession(VirtSessionKind::HidAppletRes, &cli))
+            writeCmifReply(tls, 0, nullptr, 0, cli);
+        else
+            writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_OutOfMemory), nullptr, 0);
+        sendReply(m_sessions[slot].handle);
+        virtLog("hid: CreateAppletResource\n");
+        return;
+    }
+
+    // ActivateTouchScreen (11), SetSupportedNpadStyleSet (100), SetSupportedNpadIdType (102),
+    // ActivateNpad (103), ActivateNpadWithRevision (109), etc. -> return success.
+    writeCmifReply(tls, 0, nullptr, 0);
+    sendReply(m_sessions[slot].handle);
+}
+
+void SmVirtualizer::handleHidAppletRes(int slot) {
+    void* tls = armGetTls();
+    const ParsedMsg m = parseMsg(tls);
+    closeReqHandles(m.hipc);
+
+    if (m.valid && m.cmd_id == 0) { // GetSharedMemoryHandle
+        initVirtualHidShmem();
+        if (m_hid_shmem_handle != INVALID_HANDLE) {
+            writeCmifReply(tls, 0, nullptr, 0, INVALID_HANDLE, m_hid_shmem_handle);
+        } else {
+            writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_OutOfMemory), nullptr, 0);
+        }
+        sendReply(m_sessions[slot].handle);
+        return;
+    }
+    writeCmifReply(tls, 0, nullptr, 0);
+    sendReply(m_sessions[slot].handle);
+}
+
 void SmVirtualizer::handleHidSys(int slot) {
     void* tls = armGetTls();
     const ParsedMsg m = parseMsg(tls);
@@ -998,6 +1342,155 @@ void SmVirtualizer::handleHidSys(int slot) {
         writeCmifReply(tls, 0, nullptr, 0, INVALID_HANDLE, m_unsignaled_evt_r);
     } else {
         writeCmifReply(tls, 0, nullptr, 0);
+    }
+    sendReply(m_sessions[slot].handle);
+    {
+        static int s_hidsys_logs = 0;
+        if (m.valid && s_hidsys_logs < 10) {
+            ++s_hidsys_logs;
+            char hbuf[48];
+            std::snprintf(hbuf, sizeof(hbuf), "hidsys: cmd=%u\n", (unsigned)m.cmd_id);
+            virtLog(hbuf);
+        }
+    }
+}
+
+void SmVirtualizer::handlePlUser(int slot) {
+    // Switch 2 pl:u returns 0x3e80aa (2170-8000) for legacy Switch 1 cmds 0..6.
+    // Translate Switch 1 pl:u cmds 0..5 to Switch 2 pl:u cmds 2000 & 2010
+    // (verified in ns2research CompatibilityPa COMPAT2-WIRE.md / COMPAT2-REPLIES.md).
+    void* tls = armGetTls();
+    const ParsedMsg m = parseMsg(tls);
+    closeReqHandles(m.hipc);
+
+    if (!m.valid) {
+        writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput), nullptr, 0);
+        sendReply(m_sessions[slot].handle);
+        return;
+    }
+
+    ensureRealPl();
+    if (!m_real_pl_ready) {
+        writeCmifReply(tls, MAKERESULT(Module_Libnx, LibnxError_NotInitialized), nullptr, 0);
+        sendReply(m_sessions[slot].handle);
+        return;
+    }
+
+    char post_log[128] = {};
+    auto queryFont2010 = [&](u16 font_type, u8* out_loaded, u32* out_off, u32* out_sz) -> Result {
+        // Verified from ns2research/research/modules/glue.md lines 468-485:
+        // Input (2 bytes): { u8 font_id, u8 variant (0=default) }
+        // Output (16 bytes): +0 u8 loaded, +1..3 pad,
+        //                    +4 FontInfo12 { u8 font_id, u8 variant, u8 pad[2], u32 offset, u32 size }
+        //                    => offset is u32 at +8, size is u32 at +12!
+        const u8 in_req[2] = { static_cast<u8>(font_type), 0u };
+        u8 raw[16] = {};
+        const Result rc = serviceDispatchInOut(&m_real_pl, 2010, in_req, raw);
+        u32 off = 0;
+        u32 sz  = 0;
+        if (R_SUCCEEDED(rc)) {
+            std::memcpy(&off, raw + 8,  4);
+            std::memcpy(&sz,  raw + 12, 4);
+            if (out_loaded) *out_loaded = raw[0];
+            if (out_off)    *out_off    = off;
+            if (out_sz)     *out_sz     = sz;
+        }
+        std::snprintf(post_log, sizeof(post_log), "pl: 2010(id=%u) rc=0x%x loaded=%u off=0x%x sz=0x%x\n",
+                      static_cast<unsigned>(font_type), rc, static_cast<unsigned>(raw[0]), off, sz);
+        if (R_SUCCEEDED(rc) && m_pl_shmem_handle != INVALID_HANDLE && off + 8 <= m_pl_shmem_size) {
+            static u32 s_probed_mask = 0;
+            const u32 bit = (font_type < 32) ? (1u << font_type) : 0u;
+            if (bit && !(s_probed_mask & bit)) {
+                s_probed_mask |= bit;
+                SharedMemory sm{};
+                shmemLoadRemote(&sm, m_pl_shmem_handle, m_pl_shmem_size, Perm_R);
+                if (R_SUCCEEDED(shmemMap(&sm))) {
+                    const auto* p = static_cast<const u8*>(shmemGetAddr(&sm)) + off;
+                    std::snprintf(post_log, sizeof(post_log),
+                                  "pl: 2010(id=%u) off=0x%x sz=0x%x hdr=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                  static_cast<unsigned>(font_type), off, sz,
+                                  p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+                    shmemUnmap(&sm);
+                }
+            }
+        }
+        return rc;
+    };
+
+    u32 ft = 0;
+    if (m.data_size >= 4) std::memcpy(&ft, m.data, 4);
+    const u32 cmd_id = m.cmd_id;
+
+    switch (cmd_id) {
+    case 0: { // RequestLoad(u32 font_type) -> no-op on Switch 2
+        writeCmifReply(tls, 0, nullptr, 0);
+        break;
+    }
+    case 1: { // GetLoadState(u32 font_type) -> u32 load_state (1 = Loaded)
+        u8 loaded = 0;
+        const Result rc = queryFont2010(static_cast<u16>(ft), &loaded, nullptr, nullptr);
+        if (post_log[0]) virtLog(post_log);
+        const u32 state = (R_SUCCEEDED(rc) && loaded) ? 1u : 0u;
+        writeCmifReply(tls, rc, &state, sizeof(state));
+        break;
+    }
+    case 2: { // GetSize(u32 font_type) -> u32 size
+        u32 sz = 0;
+        const Result rc = queryFont2010(static_cast<u16>(ft), nullptr, nullptr, &sz);
+        if (post_log[0]) virtLog(post_log);
+        writeCmifReply(tls, rc, &sz, sizeof(sz));
+        break;
+    }
+    case 3: { // GetSharedMemoryAddressOffset(u32 font_type) -> u32 offset
+        u32 off = 0;
+        const Result rc = queryFont2010(static_cast<u16>(ft), nullptr, &off, nullptr);
+        if (post_log[0]) virtLog(post_log);
+        writeCmifReply(tls, rc, &off, sizeof(off));
+        break;
+    }
+    case 4: { // GetSharedMemoryNativeHandle() -> copy handle via Switch 2 pl:u cmd 2000
+        if (m_pl_shmem_handle == INVALID_HANDLE) {
+            u32 shmem_sz = 0;
+            Handle h = INVALID_HANDLE;
+            const Result rc = serviceDispatchOut(&m_real_pl, 2000, shmem_sz,
+                .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+                .out_handles = &h,
+            );
+            if (R_FAILED(rc) || h == INVALID_HANDLE) {
+                writeCmifReply(tls, R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_IoError), nullptr, 0);
+                break;
+            }
+            m_pl_shmem_handle = h;
+            m_pl_shmem_size   = shmem_sz;
+        }
+        std::snprintf(post_log, sizeof(post_log), "pl: cmd 4 shmem_sz=0x%x\n", m_pl_shmem_size);
+        virtLog(post_log);
+        writeCmifReply(tls, 0, nullptr, 0, INVALID_HANDLE, m_pl_shmem_handle);
+        break;
+    }
+    case 5: { // GetSharedFontInOrderOfPriority -> 3 recv buffers: types, offsets, sizes
+        u32* out_types   = (m.hipc.meta.num_recv_buffers >= 1) ? static_cast<u32*>(hipcGetBufferAddress(&m.hipc.data.recv_buffers[0])) : nullptr;
+        u32* out_offsets = (m.hipc.meta.num_recv_buffers >= 2) ? static_cast<u32*>(hipcGetBufferAddress(&m.hipc.data.recv_buffers[1])) : nullptr;
+        u32* out_sizes   = (m.hipc.meta.num_recv_buffers >= 3) ? static_cast<u32*>(hipcGetBufferAddress(&m.hipc.data.recv_buffers[2])) : nullptr;
+        const size_t max_n = (m.hipc.meta.num_recv_buffers >= 1) ? (hipcGetBufferSize(&m.hipc.data.recv_buffers[0]) / 4u) : 0u;
+        u32 count = 0;
+        for (u16 id = 0; id < 6 && count < max_n; ++id) {
+            u8 loaded = 0;
+            u32 off = 0, sz = 0;
+            if (R_SUCCEEDED(queryFont2010(id, &loaded, &off, &sz)) && loaded && sz > 0) {
+                if (out_types)   out_types[count]   = id;
+                if (out_offsets) out_offsets[count] = off;
+                if (out_sizes)   out_sizes[count]   = sz;
+                ++count;
+            }
+        }
+        struct { u8 loaded; u8 pad[3]; u32 count; } rep = { 1u, {}, count };
+        writeCmifReply(tls, 0, &rep, sizeof(rep));
+        break;
+    }
+    default:
+        writeCmifReply(tls, 0, nullptr, 0);
+        break;
     }
     sendReply(m_sessions[slot].handle);
 }

@@ -19,6 +19,10 @@ public:
     void submitFrame(const void* pixels, uint16_t width, uint16_t height,
                      OvlFbFormat format, uint32_t stride_bytes);
 
+    /// Deswizzles a Tegra 16Bx2 block-linear RGBA4444 framebuffer (as written
+    /// by libtesla's Renderer) directly into m_pixels and bumps frame_seq.
+    void submitSwizzledRgba4444(const uint16_t* swizzled, uint16_t width, uint16_t height);
+
     /// Updates layer visibility and position (from virtual ISystemDisplayService
     /// or explicit libinject SetVisible command).
     void setVisible(bool visible);

@@ -70,6 +70,43 @@ MangoHudTelemetry          g_telemetry{};
 DeviceGetProcAddrFn   g_orig_nvn2_get_proc = nullptr;
 QueuePresentTextureFn g_orig_nvn2_present  = nullptr;
 
+using WindowSetPresentIntervalFn = void (*)(void*, int);
+WindowSetPresentIntervalFn g_orig_nvn_win_set_interval = nullptr;
+
+std::atomic<uint32_t> g_fps_cap{0};
+uint64_t              g_pace_next_tick = 0;
+
+void paceFrameIfNeeded() {
+    const uint32_t cap = g_fps_cap.load(std::memory_order_relaxed);
+    if (cap == 0 || g_freq == 0) {
+        g_pace_next_tick = 0;
+        return;
+    }
+    const uint64_t frame_ticks = g_freq / static_cast<uint64_t>(cap);
+    const uint64_t now = readArmTicks();
+    if (g_pace_next_tick == 0 || now >= g_pace_next_tick + frame_ticks * 2u) {
+        g_pace_next_tick = now + frame_ticks;
+        return;
+    }
+    if (now < g_pace_next_tick) {
+        const uint64_t rem_ticks = g_pace_next_tick - now;
+        const uint64_t rem_ns = (rem_ticks * 1000000000ULL) / g_freq;
+        if (rem_ns > 600000ULL) {
+            svcSleepThread(static_cast<s64>(rem_ns - 500000ULL));
+        }
+        while (readArmTicks() < g_pace_next_tick) {
+            asm volatile("yield");
+        }
+    }
+    g_pace_next_tick += frame_ticks;
+}
+
+void hookedNvnWindowSetPresentInterval(void* window, int interval) {
+    const int eff = mangohud::nvnHudFilterPresentInterval(window, interval);
+    if (g_orig_nvn_win_set_interval)
+        g_orig_nvn_win_set_interval(window, eff);
+}
+
 uint32_t onPresent(MangoHudApi api) {
     const uint64_t now = readArmTicks();
     if (g_last_ticks == 0) {
@@ -177,12 +214,14 @@ void hookedNvnQueuePresentTexture(void* queue, void* window, int texture_index) 
                            g_mem_used, g_mem_total, buttons,
                            has_mouse ? &mouse : nullptr,
                            &g_last_width, &g_last_height);
+    paceFrameIfNeeded();
     if (g_orig_nvn_present)
         g_orig_nvn_present(queue, window, texture_index);
 }
 
 void hookedNvn2QueuePresentTexture(void* queue, void* window, int texture_index) {
     onPresent(MangoHudApi_Nvn2);
+    paceFrameIfNeeded();
     if (g_orig_nvn2_present)
         g_orig_nvn2_present(queue, window, texture_index);
 }
@@ -222,6 +261,11 @@ GenericFn interceptNvnProc(const char* name, GenericFn fn) {
         if (fn != reinterpret_cast<GenericFn>(hookedNvnWindowInitialize))
             g_orig_nvn_win_init = reinterpret_cast<WindowInitializeFn>(fn);
         return reinterpret_cast<GenericFn>(hookedNvnWindowInitialize);
+    }
+    if (std::strcmp(name, "nvnWindowSetPresentInterval") == 0) {
+        if (fn != reinterpret_cast<GenericFn>(hookedNvnWindowSetPresentInterval))
+            g_orig_nvn_win_set_interval = reinterpret_cast<WindowSetPresentIntervalFn>(fn);
+        return reinterpret_cast<GenericFn>(hookedNvnWindowSetPresentInterval);
     }
     if (std::strcmp(name, "nvnQueueBuilderSetDevice") == 0) {
         if (fn != reinterpret_cast<GenericFn>(hookedNvnQueueBuilderSetDevice))
@@ -532,6 +576,9 @@ struct NpadCommonState {
     uint32_t attributes;
 };
 
+std::atomic<bool> g_swallow_until_release{false};
+uint32_t          g_hid_hooks_installed = 0;
+
 inline void captureAndSwallowNpad(void* raw_state, bool capture_sample) {
     if (!raw_state)
         return;
@@ -539,7 +586,18 @@ inline void captureAndSwallowNpad(void* raw_state, bool capture_sample) {
     if (capture_sample && (st->attributes & 1u) != 0u) {
         g_hid_buttons_accum.fetch_or(st->buttons, std::memory_order_relaxed);
     }
-    if (!mangohud::nvnHudMenuIsOpen())
+    bool swallow = false;
+    if (mangohud::nvnHudMenuIsOpen()) {
+        g_swallow_until_release.store(true, std::memory_order_relaxed);
+        swallow = true;
+    } else if (g_swallow_until_release.load(std::memory_order_relaxed)) {
+        if ((st->buttons & 0xFFFFULL) == 0u) {
+            g_swallow_until_release.store(false, std::memory_order_relaxed);
+        } else {
+            swallow = true;
+        }
+    }
+    if (!swallow)
         return;
     st->buttons  = 0;
     st->stick_lx = 0;
@@ -569,38 +627,126 @@ inline void captureAndSwallowNpad(void* raw_state, bool capture_sample) {
         }                                                                   \
     }
 
+#define DEFINE_NPAD_DETAIL_STATES_HOOK(HookName, StrideBytes)               \
+    HOOK_DEFINE_TRAMPOLINE(HookName) {                                      \
+        static uint64_t Callback(int* out_count, void* out_states, int count, const uint32_t* id) { \
+            const uint64_t ret = Orig(out_count, out_states, count, id);    \
+            const int n = (out_count && *out_count > 0) ? *out_count : 0;   \
+            if (out_states && n > 0) {                                      \
+                auto* base = static_cast<uint8_t*>(out_states);             \
+                for (int i = 0; i < n; ++i)                                 \
+                    captureAndSwallowNpad(base + static_cast<size_t>(i) * (StrideBytes), i == 0); \
+            }                                                               \
+            return ret;                                                     \
+        }                                                                   \
+    }
+
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadFullKey,   0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadHandheld,  0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadJoyDual,   0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadJoyLeft,   0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadJoyRight,  0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadGc,        0x30);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadSystemExt, 0x28);
+DEFINE_NPAD_DETAIL_STATES_HOOK(HookDetailGetNpadSystem,    0x28);
+
 DEFINE_NPAD_STATE_HOOK(HookGetNpadFullKey);
 DEFINE_NPAD_STATE_HOOK(HookGetNpadHandheld);
 DEFINE_NPAD_STATE_HOOK(HookGetNpadJoyDual);
 DEFINE_NPAD_STATE_HOOK(HookGetNpadJoyLeft);
 DEFINE_NPAD_STATE_HOOK(HookGetNpadJoyRight);
-DEFINE_NPAD_STATES_HOOK(HookGetNpadFullKeyStates,  0x28);
-DEFINE_NPAD_STATES_HOOK(HookGetNpadHandheldStates, 0x28);
-DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyDualStates,  0x28);
-DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyLeftStates,  0x28);
-DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyRightStates, 0x28);
+DEFINE_NPAD_STATE_HOOK(HookGetNpadGc);
+DEFINE_NPAD_STATE_HOOK(HookGetNpadSystemExt);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadFullKeyStates,   0x28);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadHandheldStates,  0x28);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyDualStates,   0x28);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyLeftStates,   0x28);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadJoyRightStates,  0x28);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadGcStates,        0x30);
+DEFINE_NPAD_STATES_HOOK(HookGetNpadSystemExtStates, 0x28);
 
 void installHidBlockHooks() {
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj"))
-        HookGetNpadFullKey::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj"))
-        HookGetNpadHandheld::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj"))
-        HookGetNpadJoyDual::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj"))
-        HookGetNpadJoyLeft::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj"))
-        HookGetNpadJoyRight::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj"))
-        HookGetNpadFullKeyStates::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj"))
-        HookGetNpadHandheldStates::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj"))
-        HookGetNpadJoyDualStates::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj"))
-        HookGetNpadJoyLeftStates::InstallAtPtr(a);
-    if (const uintptr_t a = resolveGameSymbol("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj"))
-        HookGetNpadJoyRightStates::InstallAtPtr(a);
+    uint32_t count = 0;
+
+    // Prefer nn::hid::detail::GetNpadStates(int*, T*, int, const u32&): catches both
+    // public nn::hid::GetNpadState(s) wrappers and inlined SDK calls in game binaries.
+    auto hookPair = [&count](const char* detail_sym, auto detail_install,
+                             const char* state_sym, auto state_install,
+                             const char* states_sym, auto states_install) {
+        if (const uintptr_t da = resolveGameSymbol(detail_sym)) {
+            detail_install(da);
+            ++count;
+            return;
+        }
+        if (state_sym) {
+            if (const uintptr_t a = resolveGameSymbol(state_sym)) {
+                state_install(a);
+                ++count;
+            }
+        }
+        if (states_sym) {
+            if (const uintptr_t a = resolveGameSymbol(states_sym)) {
+                states_install(a);
+                ++count;
+            }
+        }
+    };
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadFullKeyStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadFullKey::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj",
+             [](uintptr_t a) { HookGetNpadFullKey::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj",
+             [](uintptr_t a) { HookGetNpadFullKeyStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadHandheldStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadHandheld::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj",
+             [](uintptr_t a) { HookGetNpadHandheld::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj",
+             [](uintptr_t a) { HookGetNpadHandheldStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyDualStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadJoyDual::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",
+             [](uintptr_t a) { HookGetNpadJoyDual::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj",
+             [](uintptr_t a) { HookGetNpadJoyDualStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_16NpadJoyLeftStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadJoyLeft::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj",
+             [](uintptr_t a) { HookGetNpadJoyLeft::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj",
+             [](uintptr_t a) { HookGetNpadJoyLeftStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_17NpadJoyRightStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadJoyRight::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj",
+             [](uintptr_t a) { HookGetNpadJoyRight::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj",
+             [](uintptr_t a) { HookGetNpadJoyRightStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_11NpadGcStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadGc::InstallAtPtr(a); },
+             "_ZN2nn3hid12GetNpadStateEPNS0_11NpadGcStateERKj",
+             [](uintptr_t a) { HookGetNpadGc::InstallAtPtr(a); },
+             "_ZN2nn3hid13GetNpadStatesEPNS0_11NpadGcStateEiRKj",
+             [](uintptr_t a) { HookGetNpadGcStates::InstallAtPtr(a); });
+
+    hookPair("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_6system18NpadSystemExtStateEiRKj",
+             [](uintptr_t a) { HookDetailGetNpadSystemExt::InstallAtPtr(a); },
+             "_ZN2nn3hid6system12GetNpadStateEPNS1_18NpadSystemExtStateERKj",
+             [](uintptr_t a) { HookGetNpadSystemExt::InstallAtPtr(a); },
+             "_ZN2nn3hid6system13GetNpadStatesEPNS1_18NpadSystemExtStateEiRKj",
+             [](uintptr_t a) { HookGetNpadSystemExtStates::InstallAtPtr(a); });
+
+    if (const uintptr_t da = resolveGameSymbol("_ZN2nn3hid6detail13GetNpadStatesEPiPNS0_6system15NpadSystemStateEiRKj")) {
+        HookDetailGetNpadSystem::InstallAtPtr(da);
+        ++count;
+    }
+
+    g_hid_hooks_installed = count;
 }
 
 struct CachedModInfo {
@@ -662,6 +808,27 @@ void hostLogLine(const char* line) {
         mangohudClientLog(line);
 }
 
+bool hostPluginAction(const char* name, uint32_t action) {
+    return name && name[0] && mangohudClientRunPluginAction(name, action) == 0;
+}
+
+int32_t hostSdListDir(const char* path, uint32_t offset,
+                      OunceSdDirEntry* out_entries, uint32_t max_entries,
+                      uint32_t* out_total) {
+    static_assert(sizeof(OunceSdDirEntry) == sizeof(MangoHudSdDirEntry), "SdDirEntry layout match");
+    return mangohudClientSdListDir(
+        path, offset, reinterpret_cast<MangoHudSdDirEntry*>(out_entries), max_entries, out_total);
+}
+
+void hostSetFpsCap(uint32_t fps) {
+    if (fps > 240u) fps = 240u;
+    g_fps_cap.store(fps, std::memory_order_relaxed);
+}
+
+uint32_t hostGetFpsCap() {
+    return g_fps_cap.load(std::memory_order_relaxed);
+}
+
 extern "C" void exl_main(void* x0, void* x1) {
     (void)x0;
     (void)x1;
@@ -681,6 +848,20 @@ extern "C" void exl_main(void* x0, void* x1) {
     cbs.get_module_info  = hostGetModInfo;
     cbs.cfg_get_int      = mangohudClientCfgGetInt;
     cbs.cfg_set_int      = mangohudClientCfgSetInt;
+    cbs.set_clock_mhz         = mangohudClientSetClockMhz;
+    cbs.get_brightness        = mangohudClientGetBrightness;
+    cbs.set_brightness        = mangohudClientSetBrightness;
+    cbs.power_action          = mangohudClientPowerAction;
+    cbs.plugin_action         = hostPluginAction;
+    cbs.get_layeredfs_modules = mangohudClientGetLayeredFsModules;
+    cbs.set_layeredfs_modules = mangohudClientSetLayeredFsModules;
+    cbs.sd_list_dir           = hostSdListDir;
+    cbs.sd_read_text          = mangohudClientSdReadText;
+    cbs.set_fps_cap           = hostSetFpsCap;
+    cbs.get_fps_cap           = hostGetFpsCap;
+    cbs.set_present_interval  = mangohud::nvnHudSetPresentIntervalOverride;
+    cbs.get_present_interval  = mangohud::nvnHudGetPresentIntervalOverride;
+    cbs.get_window_crop       = mangohud::nvnHudGetLastCrop;
     ounce_overlay::hostInit(cbs);
     ounce_overlay::registerBuiltinEntries(ounce_overlay::hostGetApi(), true);
 
@@ -711,9 +892,9 @@ extern "C" void exl_main(void* x0, void* x1) {
     }
 
     if (const OunceOverlayApi* api = ounce_overlay::hostGetApi()) {
-        api->sys.log("libinject", "Booted: hooks=0x%x mods=%u plugin=%d",
-                     static_cast<unsigned>(hook_mask), static_cast<unsigned>(mod_count),
-                     g_connected ? 1 : 0);
+        api->sys.log("libinject", "Booted: hooks=0x%x hid=%u mods=%u plugin=%d",
+                     static_cast<unsigned>(hook_mask), static_cast<unsigned>(g_hid_hooks_installed),
+                     static_cast<unsigned>(mod_count), g_connected ? 1 : 0);
     }
 
     // Send an immediate init ping (frametime_us == 0) to the optional resident plugin.
