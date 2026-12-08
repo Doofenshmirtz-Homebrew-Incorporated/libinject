@@ -432,39 +432,14 @@ Result Vi2GlobalOverlay::initialize(LogFn log_fn, void* log_user) {
         logf(m_log_fn, m_log_user, "[vi2-ovl] vi2:m2 cmd1(sel=0x8001) rc=0x%08x\n", rc);
         if (R_SUCCEEDED(rc)) {
             m_vi2m2_open = true;
-            // Query BOTH active application PID and Switch 2 qlaunch (Home Menu) PID via pm:dmnt.
-            // Note: when a game is suspended in the background while on the Home Menu,
-            // pmdmntGetApplicationProcessId still returns the suspended game's PID, which
-            // would freeze screen0 if routed while the Home Menu is in front!
-            u64 app_pid = 0;
-            u64 qlaunch_pid = 0;
-            Result pm_rc = pmdmntInitialize();
-            Result app_rc = pm_rc;
-            Result ql_rc  = pm_rc;
-            if (R_SUCCEEDED(pm_rc)) {
-                app_rc = pmdmntGetApplicationProcessId(&app_pid);
-                ql_rc  = pmdmntGetProcessId(&qlaunch_pid, 0x0400000000001000ULL);
-                pmdmntExit();
-            }
-            logf(m_log_fn, m_log_user,
-                 "[vi2-ovl] pm:dmnt app_pid=0x%llx(rc=0x%x) qlaunch_pid=0x%llx(rc=0x%x)\n",
-                 static_cast<unsigned long long>(app_pid), app_rc,
-                 static_cast<unsigned long long>(qlaunch_pid), ql_rc);
-
-            // Prefer qlaunch_pid when available on bring-up (Home Menu), else app_pid.
-            const u64 fg_pid = (qlaunch_pid != 0) ? qlaunch_pid : app_pid;
-
             // cmd 521 takes (screen_name, kind, client_id) matching grv cmd 101's (1, q0).
-            // Pre-configure routing but keep vi2:m2 DISABLED at idle so screen0 stays 100% live;
-            // setRouteEnabled(true) turns disp@1 on only while Ultrahand/overlay is open.
-            Result r0 = 0;
-            if (fg_pid != 0)
-                r0 = m2RouteScreen(&m_vi2m2, packName8("screen0"), kUqsKind, fg_pid);
+            // Pre-configure screen1/screen2 routing; screen0 is refreshed dynamically on
+            // every setRouteEnabled(true) so a newly launched game's app_pid is picked up.
+            // Keep vi2:m2 DISABLED at idle so screen0 stays 100% under am's control.
             const Result r1 = m2RouteScreen(&m_vi2m2, packName8("screen1"), kUqsKind, kUqsClientId);
             const Result r2 = m2RouteScreen(&m_vi2m2, packName8("screen2"), kUqsKind, kUqsClientId);
             logf(m_log_fn, m_log_user,
-                 "[vi2-ovl] m2 pre-routed s0(0x%llx)=0x%x s1(0x%llx)=0x%x s2=0x%x (idle OFF)\n",
-                 static_cast<unsigned long long>(fg_pid), r0,
+                 "[vi2-ovl] m2 pre-routed s1(0x%llx)=0x%x s2=0x%x (idle OFF)\n",
                  static_cast<unsigned long long>(kUqsClientId), r1, r2);
         }
     }
@@ -606,6 +581,31 @@ void Vi2GlobalOverlay::setRouteEnabled(bool enable) {
 #if defined(__SWITCH2__)
     if (!m_vi2m2_open || enable == m_vi2m2_enabled)
         return;
+    if (enable) {
+        // Dynamically route screen0 to the active game's app_pid (gsv:t/gsv:m uses
+        // the kernel PID as vi2 client_id), falling back to adraw (0400000000000072)
+        // or qlaunch (0400000000001000) when no application is running.
+        u64 app_pid = 0;
+        u64 adraw_pid = 0;
+        u64 qlaunch_pid = 0;
+        if (R_SUCCEEDED(pmdmntInitialize())) {
+            (void)pmdmntGetApplicationProcessId(&app_pid);
+            (void)pmdmntGetProcessId(&adraw_pid, 0x0400000000000072ULL);
+            (void)pmdmntGetProcessId(&qlaunch_pid, 0x0400000000001000ULL);
+            pmdmntExit();
+        }
+        const u64 s0_id = (app_pid != 0) ? app_pid :
+                          (adraw_pid != 0) ? adraw_pid : qlaunch_pid;
+        Result r0 = 0;
+        if (s0_id != 0)
+            r0 = m2RouteScreen(&m_vi2m2, packName8("screen0"), kUqsKind, s0_id);
+        logf(m_log_fn, m_log_user,
+             "[vi2-ovl] m2 s0=0x%llx (app=0x%llx adraw=0x%llx ql=0x%llx) r0=0x%x\n",
+             static_cast<unsigned long long>(s0_id),
+             static_cast<unsigned long long>(app_pid),
+             static_cast<unsigned long long>(adraw_pid),
+             static_cast<unsigned long long>(qlaunch_pid), r0);
+    }
     const Result rc = m2SetEnabled(&m_vi2m2, enable);
     if (R_SUCCEEDED(rc))
         m_vi2m2_enabled = enable;

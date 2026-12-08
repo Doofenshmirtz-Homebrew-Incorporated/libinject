@@ -81,6 +81,7 @@ struct PluginContext {
     MangoHudFrameSample latest_frame{};
     MangoHudTelemetry   latest_telemetry{};
     uint64_t            frame_seq = 0;
+    uint64_t            last_hook_tick = 0;
 
     KaihenPluginSetting settings[Set_Count] = {
         { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
@@ -681,6 +682,11 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
     }
 
     if (command_id >= OvlLoaderCmd_GetState && command_id <= OvlLoaderCmd_SetVisible) {
+        if (command_id == OvlLoaderCmd_GetState || command_id == OvlLoaderCmd_GetFramebuffer) {
+            mutexLock(&ctx->lock);
+            ctx->last_hook_tick = armGetSystemTick();
+            mutexUnlock(&ctx->lock);
+        }
         return mangohud::ovlHostHandleCommand(command_id, input, input_size,
                                               output, output_size, buffers);
     }
@@ -705,6 +711,7 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
                 ctx->latest_frame = incoming;
                 ctx->tracker.pushFrametimeUs(ctx->latest_frame.frametime_us);
                 ++ctx->frame_seq;
+                ctx->last_hook_tick = armGetSystemTick();
                 if (ctx->frame_seq == 1) {
                     char line[128];
                     std::snprintf(line, sizeof(line),
@@ -731,6 +738,7 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         std::memset(&ctx->latest_frame, 0, sizeof(ctx->latest_frame));
         ctx->tracker.reset();
         ctx->frame_seq = 0;
+        ctx->last_hook_tick = 0;
         mutexUnlock(&ctx->lock);
         return 0;
 
@@ -1034,7 +1042,15 @@ int main(void) {
         }
 
         bool global_ovl_active = false;
-        if (overlay.isReady() && overlay.isUsingVi2Global()) {
+        uint64_t hook_tick = 0;
+        mutexLock(&ctx.lock);
+        hook_tick = ctx.last_hook_tick;
+        mutexUnlock(&ctx.lock);
+        const bool hook_active =
+            (hook_tick != 0) &&
+            (armTicksToNs(armGetSystemTick() - hook_tick) < 500000000ULL);
+
+        if (overlay.isReady() && overlay.isUsingVi2Global() && !hook_active) {
             if (ctx.hid_ok) {
                 u64 btns = 0;
                 s32 lx = 0, ly = 0, rx = 0, ry = 0;
@@ -1052,6 +1068,11 @@ int main(void) {
             global_ovl_active = mangohud::ovlHostIsVisible();
             overlay.setGlobalRouteEnabled(global_ovl_active);
         } else {
+            // When subsdk9 is actively rendering in the foreground game, keep
+            // vi2:m2(0x8001) OFF so it never hijacks screen0 (disp@0) and stalls
+            // the game's NVN swapchain; subsdk9 composites Ultrahand directly.
+            if (overlay.isReady() && overlay.isUsingVi2Global())
+                overlay.setGlobalRouteEnabled(false);
             prev_ovl_combo = false;
         }
 
