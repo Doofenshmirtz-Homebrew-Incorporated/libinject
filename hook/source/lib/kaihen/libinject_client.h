@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "../../../common/mangohud_ipc.h"
+#include "../../../common/libinject_ipc.h"
 
 #ifdef __cplusplus
 extern "C" {

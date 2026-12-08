@@ -34,8 +34,24 @@ uint32_t ovlloaderClientGetFramebuffer(uint32_t last_seq, void* dst, size_t dst_
 /// Requests nx-ovlloader to launch or switch to a specific .ovl file path.
 uint32_t ovlloaderClientLaunchOverlay(const char* path);
 
-/// Shows (1), hides (0), or toggles (2) the nx-ovlloader overlay visibility.
+/// Shows (1), hides (0), or toggles (2) the kaihen-overlay Ultrahand visibility.
 uint32_t ovlloaderClientSetVisible(uint32_t mode, uint32_t* out_active);
+
+/// Registers an injected overlay/module with kaihen-overlay (deduped by id).
+uint32_t ovlloaderClientRegisterApp(const char* id, const char* display_name,
+                                    const char* badge_text, uint32_t flags,
+                                    uint32_t* out_handle);
+
+/// Unregisters a previously registered app handle from kaihen-overlay.
+uint32_t ovlloaderClientUnregisterApp(uint32_t app_handle);
+
+/// Updates live status text/visibility of a registered app in kaihen-overlay.
+uint32_t ovlloaderClientUpdateAppStatus(uint32_t app_handle, const char* badge_text,
+                                        bool visible);
+
+/// Posts a PS5-style system toast notification through kaihen-overlay.
+uint32_t ovlloaderClientNotify(const char* title, const char* body,
+                               uint32_t style, uint32_t duration_ms);
 
 #ifdef __cplusplus
 }

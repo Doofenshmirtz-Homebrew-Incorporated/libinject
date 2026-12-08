@@ -8,7 +8,7 @@
 // optionally streams telemetry/config to the resident plugin when present.
 #include "lib.hpp"
 #include "lib/kaihen/code_write.h"
-#include "lib/kaihen/mangohud_client.h"
+#include "lib/kaihen/libinject_client.h"
 #include "builtin_mods.hpp"
 #include "nvn_hud.hpp"
 #include "overlay_host.hpp"

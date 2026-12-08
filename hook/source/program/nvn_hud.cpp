@@ -5,7 +5,7 @@
 // via pure DMA (nvnCommandBufferCopyBufferToTexture) without touching game state.
 #include "nvn_hud.hpp"
 #include "overlay_host.hpp"
-#include "../lib/kaihen/mangohud_client.h"
+#include "../lib/kaihen/libinject_client.h"
 #include "../lib/kaihen/ovlloader_client.h"
 
 #include <cstdio>
@@ -688,11 +688,31 @@ void nvnHudRender(void* queue, void* window, int texture_index,
     const bool want_hud = ounce_overlay::hostRenderHud(g_hud_rgb, &hud_w, &hud_h, &hud_corner);
     const bool want_hub = ounce_overlay::hostIsOverlayOpen();
 
-    // Poll nx-ovlloader plugin (if installed) and detect D-Right + ZR combo.
+    // Poll kaihen-overlay (if active) and detect D-Right + ZR combo.
+    static bool s_ovl_apps_registered = false;
     ++g_ovl_poll_counter;
     g_ovl_connected = ovlloaderClientIsConnected();
     if (!g_ovl_connected && (g_ovl_poll_counter == 1u || (g_ovl_poll_counter % 120u) == 0u)) {
         g_ovl_connected = (ovlloaderClientConnect() == 0);
+        if (!g_ovl_connected)
+            s_ovl_apps_registered = false;
+    }
+    if (g_ovl_connected && !s_ovl_apps_registered) {
+        s_ovl_apps_registered = true;
+        // Register libinject + all loaded in-game overlay modules into kaihen-overlay
+        // (flags=0 so VI2 never doubles badges/HUDs while subsdk9 is rendering in-game).
+        ounce_overlay::HostEntrySummary entries[12]{};
+        const int n_entries = ounce_overlay::hostListEntries(entries, 12);
+        char summary[64] = {};
+        std::snprintf(summary, sizeof(summary), "Injected (%d overlays)", n_entries);
+        (void)ovlloaderClientRegisterApp("libinject", "libinject", summary, 0, nullptr);
+        for (int i = 0; i < n_entries; ++i) {
+            char mod_id[32] = {};
+            std::snprintf(mod_id, sizeof(mod_id), "libinj:%.24s", entries[i].id);
+            (void)ovlloaderClientRegisterApp(mod_id, entries[i].title,
+                                             entries[i].hud_enabled ? "HUD active" : "Loaded",
+                                             0, nullptr);
+        }
     }
     bool want_ovl = false;
     if (g_ovl_connected) {
@@ -712,6 +732,7 @@ void nvnHudRender(void* queue, void* window, int texture_index,
                 g_ovl_state.active = 0;
                 ovlloaderClientDisconnect();
                 g_ovl_connected = false;
+                s_ovl_apps_registered = false;
             }
         }
         want_ovl = (!want_hub && g_ovl_state.active != 0);

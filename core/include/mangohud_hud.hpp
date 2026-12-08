@@ -2,7 +2,7 @@
 // Dear ImGui MangoHud overlay layout & rendering.
 #pragma once
 
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include "mangohud_config.hpp"
 #include "mangohud_stats.hpp"
 

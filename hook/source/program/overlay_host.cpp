@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "overlay_host.hpp"
 #include "imgui_font_karla.hpp"
-#include "mangohud_font.hpp"
+#include "libinject_font.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
 

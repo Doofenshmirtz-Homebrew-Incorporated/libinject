@@ -2,7 +2,7 @@
 // Switch 2 hardware telemetry poller (clkrst, ts, fan, psm, svcGetInfo).
 #pragma once
 
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 
 namespace mangohud {
 

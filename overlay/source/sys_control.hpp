@@ -6,7 +6,7 @@
 //   - SDMC read-only directory listing and bounded text reader (NEVER touches NAND)
 #pragma once
 
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include <switch.h>
 #include <cstddef>
 #include <cstdint>

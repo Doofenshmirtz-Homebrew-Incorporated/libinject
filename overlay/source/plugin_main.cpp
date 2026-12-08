@@ -3,13 +3,10 @@
 // Receives MangoHudFrameSample messages from the exlaunch-ounce subsdk9 hook,
 // polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
 // persisted to sdmc:/kaihen/config/libinject-plugin.cfg.
-#include "../../common/mangohud_ipc.h"
-#include "../../common/ovlloader_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
-#include "ovl_host.hpp"
 #include "sys_control.hpp"
 #include "telemetry.hpp"
-#include "vi_overlay.hpp"
 
 #include <kaihen/plugin.h>
 #include "kaihen_plugin_settings_compat.h"
@@ -23,7 +20,7 @@
 
 extern "C" {
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0xC00000;
+size_t __nx_heap_size = 0x200000;
 extern char* fake_heap_start;
 extern char* fake_heap_end;
 
@@ -63,8 +60,7 @@ enum SettingIndex {
     Set_Enabled   = 0,
     Set_Telemetry = 1,
     Set_Logging   = 2,
-    Set_ViOverlay = 3,
-    Set_Count     = 4,
+    Set_Count     = 3,
 };
 
 struct PluginContext {
@@ -84,10 +80,9 @@ struct PluginContext {
     uint64_t            last_hook_tick = 0;
 
     KaihenPluginSetting settings[Set_Count] = {
-        { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "telemetry",  "Hardware Telemetry",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "logging",    "Write Plugin Log",          KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
+        { "enabled",    "Enable libinject",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "telemetry",  "Hardware Telemetry", KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "logging",    "Write Plugin Log",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
     };
     KaihenPluginSettingsTable settings_table{};
 };
@@ -173,11 +168,10 @@ void saveConfig(PluginContext* ctx) {
     char buf[256];
     const int n = std::snprintf(
         buf, sizeof(buf),
-        "enabled=%u\ntelemetry=%u\nlogging=%u\nvi_overlay=%u\n",
+        "enabled=%u\ntelemetry=%u\nlogging=%u\n",
         static_cast<unsigned>(ctx->settings[Set_Enabled].value),
         static_cast<unsigned>(ctx->settings[Set_Telemetry].value),
-        static_cast<unsigned>(ctx->settings[Set_Logging].value),
-        static_cast<unsigned>(ctx->settings[Set_ViOverlay].value));
+        static_cast<unsigned>(ctx->settings[Set_Logging].value));
     if (n <= 0) return;
 
     setFsPath(kConfigPath);
@@ -622,39 +616,6 @@ uint64_t pollPluginButtons(bool hid_ok) {
     return combined;
 }
 
-void pollPluginPad(bool hid_ok, u64* out_buttons, s32* out_lx, s32* out_ly,
-                   s32* out_rx, s32* out_ry) {
-    u64 buttons = 0;
-    s32 lx = 0, ly = 0, rx = 0, ry = 0;
-    if (hid_ok) {
-        constexpr HidNpadIdType ids[] = {
-            HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
-            HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
-            HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
-        };
-        for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
-            HidNpadSystemExtState st{};
-            if (hidGetNpadStatesSystemExt(ids[i], &st, 1) == 1 &&
-                (st.attributes & HidNpadAttribute_IsConnected)) {
-                buttons |= st.buttons;
-                if (st.analog_stick_l.x != 0 || st.analog_stick_l.y != 0) {
-                    lx = st.analog_stick_l.x;
-                    ly = st.analog_stick_l.y;
-                }
-                if (st.analog_stick_r.x != 0 || st.analog_stick_r.y != 0) {
-                    rx = st.analog_stick_r.x;
-                    ry = st.analog_stick_r.y;
-                }
-            }
-        }
-    }
-    if (out_buttons) *out_buttons = buttons;
-    if (out_lx) *out_lx = lx;
-    if (out_ly) *out_ly = ly;
-    if (out_rx) *out_rx = rx;
-    if (out_ry) *out_ry = ry;
-}
-
 Result onSettingApply(void* raw_ctx, const KaihenPluginSetting* setting) {
     auto* ctx = static_cast<PluginContext*>(raw_ctx);
     if (!ctx || !setting) return 0;
@@ -679,16 +640,6 @@ Result handleCommand(u32 command_id, const void* input, size_t input_size,
         command_id == KaihenPluginSettingsCommand_SetSetting) {
         return kaihenPluginSettingsHandle(&ctx->settings_table, command_id,
                                           input, input_size, output, output_size);
-    }
-
-    if (command_id >= OvlLoaderCmd_GetState && command_id <= OvlLoaderCmd_SetVisible) {
-        if (command_id == OvlLoaderCmd_GetState || command_id == OvlLoaderCmd_GetFramebuffer) {
-            mutexLock(&ctx->lock);
-            ctx->last_hook_tick = armGetSystemTick();
-            mutexUnlock(&ctx->lock);
-        }
-        return mangohud::ovlHostHandleCommand(command_id, input, input_size,
-                                              output, output_size, buffers);
     }
 
     switch (command_id) {
@@ -941,7 +892,7 @@ int main(void) {
 
     PluginContext ctx{};
     mutexInit(&ctx.lock);
-    ctx.settings_table.name     = "MangoHud";
+    ctx.settings_table.name     = "libinject";
     ctx.settings_table.settings = ctx.settings;
     ctx.settings_table.count    = Set_Count;
     ctx.settings_table.apply    = onSettingApply;
@@ -975,105 +926,36 @@ int main(void) {
 
     ctx.hid_ok = initPluginHid(&ctx.nmouse_ok);
     loadConfig(&ctx);
-    mangohud::ovlHostSetLogger(
-        [](void* user, const char* line) {
-            auto* c = static_cast<PluginContext*>(user);
-            if (c && line)
-                logPlugin(c, line);
-        },
-        &ctx);
 
     {
         char line[160];
         std::snprintf(line, sizeof(line),
-                      "=== libinject-plugin.nso started: enabled=%u telemetry=%u logging=%u vi=%u nmouse=%u ===\n",
+                      "=== libinject-plugin.nso started: enabled=%u telemetry=%u logging=%u nmouse=%u ===\n",
                       static_cast<unsigned>(ctx.settings[Set_Enabled].value),
                       static_cast<unsigned>(ctx.settings[Set_Telemetry].value),
                       static_cast<unsigned>(ctx.settings[Set_Logging].value),
-                      static_cast<unsigned>(ctx.settings[Set_ViOverlay].value),
                       ctx.nmouse_ok ? 1u : 0u);
         logPlugin(&ctx, line);
     }
 
     mangohud::TelemetrySampler sampler;
     bool sampler_inited = false;
-    mangohud::ViOverlay overlay;
-    overlay.setLogger(
-        [](void* user, const char* line) {
-            auto* c = static_cast<PluginContext*>(user);
-            if (c && line)
-                logPlugin(c, line);
-        },
-        &ctx);
-    bool vi_attempted = false;
 
     uint32_t tick = 0;
     uint64_t last_logged_seq = 0;
-    bool prev_ovl_combo = false;
 
-    // 10 Hz idle / 30 Hz when global VI2 Ultrahand overlay is visible.
+    // 10 Hz telemetry & log loop (global VI2 overlay & ovlloader live in kaihen-overlay).
     while (true) {
-        const bool enabled   = ctx.settings[Set_Enabled].value != 0;
-        const bool want_tel  = enabled && (ctx.settings[Set_Telemetry].value != 0);
-        const bool want_vi   = enabled && (ctx.settings[Set_ViOverlay].value != 0);
+        const bool enabled  = ctx.settings[Set_Enabled].value != 0;
+        const bool want_tel = enabled && (ctx.settings[Set_Telemetry].value != 0);
 
         if (want_tel && !sampler_inited) {
             sampler.initialize();
             sampler_inited = true;
-            logPlugin(&ctx, "mangohud.nso: sampler_ok\n");
+            logPlugin(&ctx, "libinject-plugin: sampler_ok\n");
         } else if (!want_tel && sampler_inited) {
             sampler.shutdown();
             sampler_inited = false;
-        }
-
-        if (want_vi && !vi_attempted) {
-            vi_attempted = true;
-            int vi_tier = -1;
-            const Result vi_rc = overlay.initialize(&vi_tier);
-            char line[128];
-            std::snprintf(line, sizeof(line),
-                          "mangohud.nso: vi_rc=0x%x tier=%d ready=%d\n",
-                          vi_rc, vi_tier, overlay.isReady() ? 1 : 0);
-            logPlugin(&ctx, line);
-        } else if (!want_vi) {
-            if (overlay.isReady())
-                overlay.shutdown();
-            vi_attempted = false;
-        }
-
-        bool global_ovl_active = false;
-        uint64_t hook_tick = 0;
-        mutexLock(&ctx.lock);
-        hook_tick = ctx.last_hook_tick;
-        mutexUnlock(&ctx.lock);
-        const bool hook_active =
-            (hook_tick != 0) &&
-            (armTicksToNs(armGetSystemTick() - hook_tick) < 500000000ULL);
-
-        if (overlay.isReady() && overlay.isUsingVi2Global() && !hook_active) {
-            if (ctx.hid_ok) {
-                u64 btns = 0;
-                s32 lx = 0, ly = 0, rx = 0, ry = 0;
-                pollPluginPad(ctx.hid_ok, &btns, &lx, &ly, &rx, &ry);
-                constexpr u64 kComboTesla = HidNpadButton_L | HidNpadButton_Down | HidNpadButton_StickR;
-                constexpr u64 kComboQuick = HidNpadButton_Right | HidNpadButton_ZR;
-                const bool combo_now = ((btns & kComboTesla) == kComboTesla) ||
-                                       ((btns & kComboQuick) == kComboQuick);
-                const bool toggle_edge = combo_now && !prev_ovl_combo;
-                prev_ovl_combo = combo_now;
-                if (toggle_edge)
-                    logPlugin(&ctx, "[vi2-ovl] global Ultrahand combo pressed!\n");
-                mangohud::ovlHostPollGlobalInput(btns, lx, ly, rx, ry, toggle_edge);
-            }
-            global_ovl_active = mangohud::ovlHostIsVisible();
-            overlay.setGlobalRouteEnabled(global_ovl_active);
-        } else {
-            // When subsdk9 is actively rendering in the foreground game, keep
-            // vi2:m2(0x8001) OFF so it never hijacks screen0 (disp@0) and stalls
-            // the game's NVN swapchain; subsdk9 composites Ultrahand directly.
-            if (overlay.isReady() && overlay.isUsingVi2Global())
-                overlay.setGlobalRouteEnabled(false);
-            prev_ovl_combo = false;
         }
 
         if (sampler_inited && (tick % 5u) == 0u) {
@@ -1084,28 +966,18 @@ int main(void) {
             mutexUnlock(&ctx.lock);
         }
 
-        const bool should_draw = overlay.isReady() &&
-                                 (!overlay.isUsingVi2Global() || global_ovl_active);
-        if (enabled && (should_draw || (ctx.sd_ok && (tick % 50u) == 0u))) {
+        if (enabled && ctx.sd_ok && (tick % 50u) == 0u) {
             mangohud::FrameStats stats{};
-            float graph[mangohud::FrametimeTracker::kGraphSize];
-            size_t graph_n = 0;
             MangoHudFrameSample frame{};
-            MangoHudTelemetry tel{};
             uint64_t seq = 0;
 
             mutexLock(&ctx.lock);
-            stats   = ctx.tracker.computeStats();
-            graph_n = ctx.tracker.copyGraphMs(graph, mangohud::FrametimeTracker::kGraphSize);
-            frame   = ctx.latest_frame;
-            tel     = ctx.latest_telemetry;
-            seq     = ctx.frame_seq;
+            stats = ctx.tracker.computeStats();
+            frame = ctx.latest_frame;
+            seq   = ctx.frame_seq;
             mutexUnlock(&ctx.lock);
 
-            if (should_draw)
-                overlay.draw(stats, graph, graph_n, frame, tel, seq > 0);
-
-            if (ctx.sd_ok && seq != last_logged_seq && (tick % 50u) == 0u) {
+            if (seq != last_logged_seq) {
                 last_logged_seq = seq;
                 char line[128];
                 std::snprintf(line, sizeof(line),
@@ -1117,7 +989,7 @@ int main(void) {
         }
 
         ++tick;
-        const s64 sleep_ns = global_ovl_active ? 33000000LL : 100000000LL;
+        constexpr s64 sleep_ns = 100000000LL;
         if (exit_event != INVALID_HANDLE) {
             if (svcWaitSynchronizationSingle(exit_event, sleep_ns) != KERNELRESULT(TimedOut))
                 break;
@@ -1126,9 +998,7 @@ int main(void) {
         }
     }
 
-    if (overlay.isReady()) overlay.shutdown();
     pluginServiceStop(&server);
-    mangohud::ovlHostShutdown();
     ctx.sys_ctrl.shutdown();
     if (sampler_inited) sampler.shutdown();
     if (ctx.sd_ok) {

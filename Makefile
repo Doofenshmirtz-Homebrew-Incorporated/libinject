@@ -22,9 +22,9 @@ KAIHEN_DIR_ABS     := $(abspath $(KAIHEN_DIR))
 KAIHEN_INCLUDE_ABS := $(abspath $(KAIHEN_INCLUDE))
 KAIHEN_SUBMAKE_ARGS := KAIHEN_DIR="$(KAIHEN_DIR_ABS)" KAIHEN_INCLUDE="$(KAIHEN_INCLUDE_ABS)"
 
-.PHONY: all core hook modules overlay ovlloader test clean
+.PHONY: all core hook modules overlay test clean
 
-all: core hook modules overlay ovlloader
+all: core hook modules overlay
 
 core:
 	$(MAKE) -C core
@@ -38,16 +38,11 @@ modules:
 overlay: core hook
 	$(MAKE) -C overlay $(KAIHEN_SUBMAKE_ARGS)
 
-ovlloader:
-	$(MAKE) -C ovlloader $(KAIHEN_SUBMAKE_ARGS)
-
 test:
 	$(MAKE) -C core test
-	$(MAKE) -C ovlloader test
 
 clean:
 	$(MAKE) -C core clean
 	$(MAKE) -C hook clean
 	$(MAKE) -C modules clean
 	$(MAKE) -C overlay clean
-	$(MAKE) -C ovlloader clean

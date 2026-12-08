@@ -166,7 +166,7 @@ See `examples/sample_mod/sample_mod.c` and `modules/mangohud/mangohud_mod.cpp` f
 ## Repository Layout
 
 - `include/`: Public C ABI (`libinject.h`, `ounce_overlay.h`) and C++ wrapper (`libinject.hpp`)
-- `common/`: Shared IPC headers (`mangohud_ipc.h`, `ovlloader_ipc.h`, `kaihen_plugin_settings_compat.h`)
+- `common/`: Shared IPC headers (`libinject_ipc.h`, `ovlloader_ipc.h`, `kaihen_plugin_settings_compat.h`)
 - `core/`: Portable MangoHud config parser, frametime stats, and host tests
 - `hook/`: Standalone `subsdk9` in-game runtime (NVN/Vulkan/HID hooks, compositor, built-in tabs)
 - `modules/`: Freestanding drop-in `.nso` module SDK (`sdk/`) and standalone MangoHud (`mangohud/`)

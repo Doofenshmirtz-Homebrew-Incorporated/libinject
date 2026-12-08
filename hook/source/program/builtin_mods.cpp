@@ -3,7 +3,7 @@
 #include "overlay_host.hpp"
 #if defined(__SWITCH2__)
 #include "nvn_hud.hpp"
-#include "../lib/kaihen/mangohud_client.h"
+#include "../lib/kaihen/libinject_client.h"
 #include "../lib/kaihen/ovlloader_client.h"
 #endif
 
@@ -81,9 +81,9 @@ void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
 #if defined(__SWITCH2__)
     api->ui.spacing();
     api->ui.text_colored(0.45f, 0.78f, 1.0f, 1.0f, "Ultrahand Native (Switch 2 / libtesla-ounce)");
-    api->ui.text_disabled("Hotkey: D-Right + ZR  |  Hosted in libinject-plugin.nso");
+    api->ui.text_disabled("Hotkey: D-Right + ZR  |  Hosted in kaiHEN (kaihen-overlay)");
     if (!ovlloaderClientIsConnected()) {
-        api->ui.text_colored(0.95f, 0.65f, 0.25f, 1.0f, "Status: libinject-plugin not connected");
+        api->ui.text_colored(0.95f, 0.65f, 0.25f, 1.0f, "Status: kaihen-overlay not connected");
         if (api->ui.button("Connect & Open Ultrahand", 0.0f, 0.0f)) {
             if (ovlloaderClientConnect() == 0) {
                 uint32_t active = 0;
@@ -91,14 +91,14 @@ void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
                 mangohud::nvnHudNotifyOverlayVisible(true);
                 hostSetOverlayOpen(false);
             } else {
-                api->sys.log("ultrahand", "Failed to connect to libinject-plugin.nso");
+                api->sys.log("ultrahand", "Failed to connect to kaihen-overlay");
             }
         }
         api->ui.same_line(0.0f, 8.0f);
-        if (api->ui.small_button("Restart Plugin")) {
+        if (api->ui.small_button("Restart Overlay")) {
             const uint32_t rrc = ovlloaderClientRestartPlugin();
             char msg[96];
-            std::snprintf(msg, sizeof(msg), "Restart libinject-plugin requested (rc=0x%x)", rrc);
+            std::snprintf(msg, sizeof(msg), "Restart kaihen-overlay requested (rc=0x%x)", rrc);
             api->sys.log("ultrahand", msg);
         }
     } else {
@@ -133,10 +133,10 @@ void modulesListOnDrawEntry(const OunceOverlayApi* api, void*) {
             mangohud::nvnHudNotifyOverlayVisible(false);
         }
         api->ui.same_line(0.0f, 8.0f);
-        if (api->ui.small_button("Restart Plugin")) {
+        if (api->ui.small_button("Restart Overlay")) {
             const uint32_t rrc = ovlloaderClientRestartPlugin();
             char msg[96];
-            std::snprintf(msg, sizeof(msg), "Restart libinject-plugin requested (rc=0x%x)", rrc);
+            std::snprintf(msg, sizeof(msg), "Restart kaihen-overlay requested (rc=0x%x)", rrc);
             api->sys.log("ultrahand", msg);
         }
     }

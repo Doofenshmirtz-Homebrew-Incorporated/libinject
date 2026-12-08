@@ -4,6 +4,8 @@ hook/build/
 hook/deploy/
 modules/build/
 overlay/build/
+ovlloader/build/
+third_party/ultrahand-ounce/build_ns2/
 
 # Intermediate compiler/linker outputs
 *.o

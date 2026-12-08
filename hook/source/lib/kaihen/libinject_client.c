@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "mangohud_client.h"
+#include "libinject_client.h"
 
 #include <kaihen.h>
 #include "../../../../common/kaihen_plugin_settings_compat.h"
@@ -45,7 +45,7 @@ static Result ensureRoSession(void) {
     return rc;
 }
 
-Result mangohudClientOpenNamedPlugin(const char* plugin_name, Service* out_service) {
+Result libinjectOpenNamedPlugin(const char* plugin_name, Service* out_service) {
     if (!plugin_name || !plugin_name[0] || !out_service)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     Result rc = ensureRoSession();
@@ -63,7 +63,7 @@ Result mangohudClientOpenNamedPlugin(const char* plugin_name, Service* out_servi
     return rc;
 }
 
-Result mangohudClientRunPluginAction(const char* plugin_name, uint32_t action) {
+Result libinjectRunPluginAction(const char* plugin_name, uint32_t action) {
     if (!plugin_name || !plugin_name[0])
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     Result rc = ensureRoSession();

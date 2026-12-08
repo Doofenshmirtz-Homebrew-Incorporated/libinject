@@ -5,7 +5,7 @@
 // pure DMA (nvnCommandBufferCopyBufferToTexture) without touching game state.
 #pragma once
 
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include <cstdint>
 
 namespace mangohud {

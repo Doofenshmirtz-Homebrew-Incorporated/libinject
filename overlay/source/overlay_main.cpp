@@ -7,7 +7,7 @@
 //   - Panel 1 (Right-Top): LayeredFS auto-inject (kaihen.ini [modules]) &
 //                          optional helper plugin toggles
 //   - Panel 2 (Right-Bottom): Per-game manual subsdk9 hook manager
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include "drako_imgui.hpp"
 #include "game_picker.hpp"
 #include "imgui.h"
@@ -711,19 +711,6 @@ void fillSettingHoverInfo(const KaihenPluginSetting& item, HoverInfoModal& out) 
                       "Writes plugin startup and diagnostic log lines to /kaihen/logs/.");
         std::snprintf(out.off_effect, sizeof(out.off_effect),
                       "Silences plugin log file writes to the SD card.");
-        std::snprintf(out.applies, sizeof(out.applies),
-                      "Applies live immediately and saves to SD.");
-    } else if (std::strcmp(item.key, "vi_overlay") == 0) {
-        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject-plugin.cfg");
-        std::snprintf(out.config_entry, sizeof(out.config_entry),
-                      "vi_overlay=%u  (default: 0)", out.state_on ? 1u : 0u);
-        std::snprintf(out.summary, sizeof(out.summary),
-                      "Experimental standalone VI display layer rendered by the resident "
-                      "plugin outside the game's NVN swapchain. Keep OFF for normal use.");
-        std::snprintf(out.on_effect, sizeof(out.on_effect),
-                      "Attempts to open an experimental system VI overlay layer.");
-        std::snprintf(out.off_effect, sizeof(out.off_effect),
-                      "Uses the standard in-game NVN libinject overlay host (recommended).");
         std::snprintf(out.applies, sizeof(out.applies),
                       "Applies live immediately and saves to SD.");
     } else {

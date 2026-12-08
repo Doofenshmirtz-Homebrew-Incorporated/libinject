@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../include/mangohud_config.hpp"
 #include "../include/mangohud_stats.hpp"
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 
 #include <cassert>
 #include <cmath>

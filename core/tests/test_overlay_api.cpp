@@ -5,7 +5,7 @@
 //   - Always-on HUD canvas API (api->hud) driven by MangoHud example module
 //   - External C sample_mod.c + Dear ImGui 1.91.8 + Karla Base Hub rasterizer
 #include "../../include/libinject.hpp"
-#include "../../common/mangohud_ipc.h"
+#include "../../common/libinject_ipc.h"
 #include "../../hook/source/program/overlay_host.hpp"
 #include "../../hook/source/program/builtin_mods.hpp"
 #include "../../modules/mangohud/mangohud_mod.hpp"

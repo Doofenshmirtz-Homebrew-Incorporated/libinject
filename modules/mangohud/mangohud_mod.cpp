@@ -11,7 +11,7 @@
 
 namespace {
 
-// Telemetry validity & sentinel constants (matches common/mangohud_ipc.h).
+// Telemetry validity & sentinel constants (matches common/libinject_ipc.h).
 constexpr uint8_t  kTelValidClocks  = 1u << 0;
 constexpr uint8_t  kTelValidTemps   = 1u << 1;
 constexpr uint8_t  kTelValidFan     = 1u << 2;
