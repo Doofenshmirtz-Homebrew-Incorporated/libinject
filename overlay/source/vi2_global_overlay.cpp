@@ -72,7 +72,9 @@ Result grvDestroyUserQuick(TipcService* grv, u32 slot) {
     return tipcDispatchIn(grv, 102, slot);
 }
 
-constexpr u64 kGrvProcKey = 0x4D48554400000001ULL;
+constexpr u64 kGrvProcKey  = 0x4D48554400000001ULL;
+constexpr u64 kUqsKind     = 1ULL;
+constexpr u64 kUqsClientId = 0x4D485544ULL;
 
 Result grvBindProcessKeyed(TipcService* grv, u64 key, Handle process_handle) {
     const struct __attribute__((packed)) {
@@ -342,8 +344,10 @@ Result Vi2GlobalOverlay::initialize(LogFn log_fn, void* log_user) {
     logf(m_log_fn, m_log_user, "[vi2-ovl] grv cmd321(bind keyed proc) rc=0x%08x\n", rc);
     if (R_FAILED(rc)) { shutdown(); return rc; }
 
-    rc = grvCreateUserQuick(&m_grv, 1, 0, &m_uqs, &m_uqs_slot);
-    logf(m_log_fn, m_log_user, "[vi2-ovl] grv cmd101(UserQuick) rc=0x%08x slot=%u\n", rc, m_uqs_slot);
+    // In vi2.autogen 0x108890..0x108898: [x19+32] = 1 (kind), [x19+40] = q0 (client_id).
+    rc = grvCreateUserQuick(&m_grv, kUqsClientId, 0, &m_uqs, &m_uqs_slot);
+    logf(m_log_fn, m_log_user, "[vi2-ovl] grv cmd101(UserQuick id=0x%llx) rc=0x%08x slot=%u\n",
+         static_cast<unsigned long long>(kUqsClientId), rc, m_uqs_slot);
     if (R_FAILED(rc)) { shutdown(); return rc; }
     m_uqs_open = true;
 
@@ -371,9 +375,7 @@ Result Vi2GlobalOverlay::initialize(LogFn log_fn, void* log_user) {
         u8   fam;
     };
     static const RegAttempt kAttempts[] = {
-        { "PL 512x160 fam=1",        false, 512, 160, 0x50000, 0, 1 },
-        { "BL-log2=4 512x128 fam=1", true,  512, 128, 0x40000, 4, 1 },
-        { "BL-log2=0 512x160 fam=1", true,  512, 160, 0x50000, 0, 1 },
+        { "PL 1280x720 fam=1", false, kWidth, kHeight, kSingleBufBytes, 0, 1 },
     };
     bool reg_ok = false;
     for (size_t i = 0; i < sizeof(kAttempts) / sizeof(kAttempts[0]); ++i) {
@@ -430,20 +432,45 @@ Result Vi2GlobalOverlay::initialize(LogFn log_fn, void* log_user) {
         logf(m_log_fn, m_log_user, "[vi2-ovl] vi2:m2 cmd1(sel=0x8001) rc=0x%08x\n", rc);
         if (R_SUCCEEDED(rc)) {
             m_vi2m2_open = true;
-            const Result r0 = m2RouteScreen(&m_vi2m2, packName8("screen0"), packName8("default"), packName8("default"));
-            const Result r1 = m2RouteScreen(&m_vi2m2, packName8("screen1"), packName8("overlay"), packName8("default"));
-            const Result r2 = m2RouteScreen(&m_vi2m2, packName8("screen2"), packName8("test"),    packName8("default"));
-            const Result re = m2SetEnabled(&m_vi2m2, true);
+            // Query BOTH active application PID and Switch 2 qlaunch (Home Menu) PID via pm:dmnt.
+            // Note: when a game is suspended in the background while on the Home Menu,
+            // pmdmntGetApplicationProcessId still returns the suspended game's PID, which
+            // would freeze screen0 if routed while the Home Menu is in front!
+            u64 app_pid = 0;
+            u64 qlaunch_pid = 0;
+            Result pm_rc = pmdmntInitialize();
+            Result app_rc = pm_rc;
+            Result ql_rc  = pm_rc;
+            if (R_SUCCEEDED(pm_rc)) {
+                app_rc = pmdmntGetApplicationProcessId(&app_pid);
+                ql_rc  = pmdmntGetProcessId(&qlaunch_pid, 0x0400000000001000ULL);
+                pmdmntExit();
+            }
             logf(m_log_fn, m_log_user,
-                 "[vi2-ovl] m2 route s0=0x%x s1=0x%x s2=0x%x enable=0x%x\n",
-                 r0, r1, r2, re);
-            if (R_SUCCEEDED(re))
-                m_vi2m2_enabled = true;
+                 "[vi2-ovl] pm:dmnt app_pid=0x%llx(rc=0x%x) qlaunch_pid=0x%llx(rc=0x%x)\n",
+                 static_cast<unsigned long long>(app_pid), app_rc,
+                 static_cast<unsigned long long>(qlaunch_pid), ql_rc);
+
+            // Prefer qlaunch_pid when available on bring-up (Home Menu), else app_pid.
+            const u64 fg_pid = (qlaunch_pid != 0) ? qlaunch_pid : app_pid;
+
+            // cmd 521 takes (screen_name, kind, client_id) matching grv cmd 101's (1, q0).
+            // Pre-configure routing but keep vi2:m2 DISABLED at idle so screen0 stays 100% live;
+            // setRouteEnabled(true) turns disp@1 on only while Ultrahand/overlay is open.
+            Result r0 = 0;
+            if (fg_pid != 0)
+                r0 = m2RouteScreen(&m_vi2m2, packName8("screen0"), kUqsKind, fg_pid);
+            const Result r1 = m2RouteScreen(&m_vi2m2, packName8("screen1"), kUqsKind, kUqsClientId);
+            const Result r2 = m2RouteScreen(&m_vi2m2, packName8("screen2"), kUqsKind, kUqsClientId);
+            logf(m_log_fn, m_log_user,
+                 "[vi2-ovl] m2 pre-routed s0(0x%llx)=0x%x s1(0x%llx)=0x%x s2=0x%x (idle OFF)\n",
+                 static_cast<unsigned long long>(fg_pid), r0,
+                 static_cast<unsigned long long>(kUqsClientId), r1, r2);
         }
     }
 
-    // Open "test" (screen2 / disp@2) now that vi2:m2(0x8001) routes it to disp@2.
-    static const char* kCandidates[] = { "test", "overlay" };
+    // Open "overlay" (screen1 / disp@1), falling back to "overlay0" (screen2 / disp@2).
+    static const char* kCandidates[] = { "overlay", "overlay0" };
     m_endpoint_name = packName8("default");
     m_layer_token   = 0x4D48554400000001ULL; // 'MHUD' + 1
 
@@ -491,35 +518,9 @@ Result Vi2GlobalOverlay::initialize(LogFn log_fn, void* log_user) {
             continue;
         }
         m_layer_select = true;
-
-        // Probe whether this display plane is actively scanning out:
-        // present slot 0, sleep 40ms, present slot 1, and check if slot 0 released.
-        u64 avail0 = 0, avail1 = 0;
-        const Result prc0 = uqsPresentLayer(&m_uqs, m_layer_token, 0, 1, kWidth, kHeight, &avail0);
-        svcSleepThread(40000000LL);
-        const Result prc1 = uqsPresentLayer(&m_uqs, m_layer_token, 1, 2, kWidth, kHeight, &avail1);
-        logf(m_log_fn, m_log_user,
-             "[vi2-ovl] probe('%s') p0=0x%x(avail=0x%llx) p1=0x%x(avail=0x%llx)\n",
-             cname, prc0, static_cast<unsigned long long>(avail0),
-             prc1, static_cast<unsigned long long>(avail1));
-
-        const bool is_consuming = R_SUCCEEDED(prc0) && R_SUCCEEDED(prc1) && ((avail1 & 1ULL) != 0);
-        if (is_consuming || i + 1 == sizeof(kCandidates) / sizeof(kCandidates[0])) {
-            opened = true;
-            logf(m_log_fn, m_log_user, "[vi2-ovl] READY on display '%s' (consuming=%u)!\n",
-                 cname, is_consuming ? 1u : 0u);
-            break;
-        }
-
-        // Not actively consuming; tear down and try the next candidate.
-        uqsClearLayerSelection(&m_uqs, m_display_name, m_endpoint_name);
-        m_layer_select = false;
-        uqsDetachLayer(&m_uqs, m_layer_token);
-        m_layer_attach = false;
-        uqsCloseLayer(&m_uqs, m_layer_token);
-        m_layer_open = false;
-        uqsCloseDisplay(&m_uqs, m_display_name);
-        m_display_open = false;
+        opened = true;
+        logf(m_log_fn, m_log_user, "[vi2-ovl] READY on display '%s'!\n", cname);
+        break;
     }
 
     if (!opened) {
@@ -601,6 +602,20 @@ void Vi2GlobalOverlay::shutdown() {
     m_ready = false;
 }
 
+void Vi2GlobalOverlay::setRouteEnabled(bool enable) {
+#if defined(__SWITCH2__)
+    if (!m_vi2m2_open || enable == m_vi2m2_enabled)
+        return;
+    const Result rc = m2SetEnabled(&m_vi2m2, enable);
+    if (R_SUCCEEDED(rc))
+        m_vi2m2_enabled = enable;
+    logf(m_log_fn, m_log_user, "[vi2-ovl] m2 setRouteEnabled(%u) rc=0x%08x\n",
+         enable ? 1u : 0u, rc);
+#else
+    (void)enable;
+#endif
+}
+
 uint32_t* Vi2GlobalOverlay::beginFrame(uint32_t* out_stride_px) {
     if (out_stride_px) *out_stride_px = kWidth;
 #if defined(__SWITCH2__)
@@ -625,7 +640,7 @@ Result Vi2GlobalOverlay::presentFrame() {
     const u32 image_id = 1u + static_cast<u32>(m_cur_buf);
     const Result rc = uqsPresentLayer(&m_uqs, m_layer_token, m_cur_buf, image_id,
                                       kWidth, kHeight, &avail_slots);
-    if (m_present_count < 3 || R_FAILED(rc)) {
+    if (m_present_count < 4 || R_FAILED(rc)) {
         logf(m_log_fn, m_log_user,
              "[vi2-ovl] PresentLayer(#%u slot=%u img=%u) rc=0x%08x avail=0x%llx\n",
              m_present_count, static_cast<unsigned>(m_cur_buf), image_id,

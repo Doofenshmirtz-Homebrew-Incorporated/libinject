@@ -29,6 +29,13 @@ public:
     void shutdown();
 
     bool isReady() const { return m_ready; }
+    bool isUsingVi2Global() const { return m_use_vi2_global; }
+    void setGlobalRouteEnabled(bool enable) {
+        if (m_use_vi2_global) m_vi2_global.setRouteEnabled(enable);
+    }
+    bool isGlobalRouteEnabled() const {
+        return m_use_vi2_global && m_vi2_global.isRouteEnabled();
+    }
     void setVisible(bool visible) { m_visible = visible; }
     bool isVisible() const { return m_visible; }
 

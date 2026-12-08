@@ -287,6 +287,73 @@ void ovlHostSetLogger(OvlLogFn fn, void* user) {
     g_log_user = user;
 }
 
+static uint16_t g_ovl_blit_tmp[OVLLOADER_FB_MAX_PIXELS];
+
+bool ovlHostIsVisible() {
+    return g_fb && g_fb->isVisible();
+}
+
+void ovlHostPollGlobalInput(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, bool toggle_pressed) {
+    if (toggle_pressed) {
+        bool was_running = false;
+        if (ensureUltrahandStarted(&was_running) && was_running) {
+            g_toggle_pending.store(true, std::memory_order_release);
+        }
+    }
+    if (g_fb) {
+        OvlInputState in{};
+        in.buttons          = buttons;
+        in.lstick_x         = lx;
+        in.lstick_y         = ly;
+        in.rstick_x         = rx;
+        in.rstick_y         = ry;
+        in.swapchain_w      = 1280;
+        in.swapchain_h      = 720;
+        in.toggle_requested = toggle_pressed ? 1u : 0u;
+        g_fb->updateInput(in);
+    }
+}
+
+bool ovlHostBlitToRgba8888(uint32_t* dst, uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride_px) {
+    if (!dst || !g_fb || !g_fb->isVisible())
+        return false;
+
+    OvlFrameReply rep{};
+    g_fb->copyFramebuffer(0, g_ovl_blit_tmp, sizeof(g_ovl_blit_tmp), &rep);
+    if (rep.width == 0 || rep.height == 0)
+        return false;
+
+    OvlDisplayState st{};
+    g_fb->getDisplayState(&st);
+
+    const uint32_t src_w = rep.width;
+    const uint32_t src_h = rep.height;
+    const int32_t  ox    = static_cast<int32_t>(st.layer_x);
+    const int32_t  oy    = static_cast<int32_t>(st.layer_y);
+
+    for (uint32_t y = 0; y < src_h; ++y) {
+        const int32_t dy = oy + static_cast<int32_t>(y);
+        if (dy < 0 || static_cast<uint32_t>(dy) >= dst_h)
+            continue;
+        const uint16_t* srow = g_ovl_blit_tmp + static_cast<size_t>(y) * src_w;
+        uint32_t*       drow = dst + static_cast<size_t>(dy) * dst_stride_px;
+        for (uint32_t x = 0; x < src_w; ++x) {
+            const int32_t dx = ox + static_cast<int32_t>(x);
+            if (dx < 0 || static_cast<uint32_t>(dx) >= dst_w)
+                continue;
+            const uint16_t p = srow[x];
+            if (p == 0)
+                continue;
+            const uint32_t r = (p & 0x000Fu) * 17u;
+            const uint32_t g = ((p >> 4) & 0x000Fu) * 17u;
+            const uint32_t b = ((p >> 8) & 0x000Fu) * 17u;
+            const uint32_t a = ((p >> 12) & 0x000Fu) * 17u;
+            drow[dx] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+    return true;
+}
+
 Result ovlHostHandleCommand(u32 command_id, const void* input, size_t input_size,
                             void* output, size_t* output_size,
                             PluginServiceBuffers* buffers) {

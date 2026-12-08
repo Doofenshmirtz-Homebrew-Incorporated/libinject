@@ -23,7 +23,7 @@
 
 extern "C" {
 u32 __nx_applet_type = AppletType_None;
-size_t __nx_heap_size = 0x400000;
+size_t __nx_heap_size = 0xC00000;
 extern char* fake_heap_start;
 extern char* fake_heap_end;
 
@@ -31,6 +31,14 @@ void __libnx_initheap(void) {
     void* addr = nullptr;
     size_t size = __nx_heap_size;
     Result rc = svcSetHeapSize(&addr, size);
+    if (R_FAILED(rc) && size > 0x800000) {
+        size = 0x800000;
+        rc = svcSetHeapSize(&addr, size);
+    }
+    if (R_FAILED(rc) && size > 0x400000) {
+        size = 0x400000;
+        rc = svcSetHeapSize(&addr, size);
+    }
     if (R_FAILED(rc) && size > 0x200000) {
         size = 0x200000;
         rc = svcSetHeapSize(&addr, size);
@@ -78,7 +86,7 @@ struct PluginContext {
         { "enabled",    "Enable MangoHud",           KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
         { "telemetry",  "Hardware Telemetry",        KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
         { "logging",    "Write Plugin Log",          KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
-        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 1, 0, 1, 1, {0, 0, 0} },
+        { "vi_overlay", "VI Overlay (Experimental)", KaihenPluginSetting_Bool, 0, 0, 1, 1, {0, 0, 0} },
     };
     KaihenPluginSettingsTable settings_table{};
 };
@@ -613,6 +621,39 @@ uint64_t pollPluginButtons(bool hid_ok) {
     return combined;
 }
 
+void pollPluginPad(bool hid_ok, u64* out_buttons, s32* out_lx, s32* out_ly,
+                   s32* out_rx, s32* out_ry) {
+    u64 buttons = 0;
+    s32 lx = 0, ly = 0, rx = 0, ry = 0;
+    if (hid_ok) {
+        constexpr HidNpadIdType ids[] = {
+            HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+            HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+            HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+        };
+        for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+            HidNpadSystemExtState st{};
+            if (hidGetNpadStatesSystemExt(ids[i], &st, 1) == 1 &&
+                (st.attributes & HidNpadAttribute_IsConnected)) {
+                buttons |= st.buttons;
+                if (st.analog_stick_l.x != 0 || st.analog_stick_l.y != 0) {
+                    lx = st.analog_stick_l.x;
+                    ly = st.analog_stick_l.y;
+                }
+                if (st.analog_stick_r.x != 0 || st.analog_stick_r.y != 0) {
+                    rx = st.analog_stick_r.x;
+                    ry = st.analog_stick_r.y;
+                }
+            }
+        }
+    }
+    if (out_buttons) *out_buttons = buttons;
+    if (out_lx) *out_lx = lx;
+    if (out_ly) *out_ly = ly;
+    if (out_rx) *out_rx = rx;
+    if (out_ry) *out_ry = ry;
+}
+
 Result onSettingApply(void* raw_ctx, const KaihenPluginSetting* setting) {
     auto* ctx = static_cast<PluginContext*>(raw_ctx);
     if (!ctx || !setting) return 0;
@@ -926,7 +967,6 @@ int main(void) {
 
     ctx.hid_ok = initPluginHid(&ctx.nmouse_ok);
     loadConfig(&ctx);
-    ctx.settings[Set_ViOverlay].value = 1;
     mangohud::ovlHostSetLogger(
         [](void* user, const char* line) {
             auto* c = static_cast<PluginContext*>(user);
@@ -961,8 +1001,9 @@ int main(void) {
 
     uint32_t tick = 0;
     uint64_t last_logged_seq = 0;
+    bool prev_ovl_combo = false;
 
-    // 10 Hz loop: responds to live enable/disable changes from ounce-hbmenu.
+    // 10 Hz idle / 30 Hz when global VI2 Ultrahand overlay is visible.
     while (true) {
         const bool enabled   = ctx.settings[Set_Enabled].value != 0;
         const bool want_tel  = enabled && (ctx.settings[Set_Telemetry].value != 0);
@@ -992,6 +1033,28 @@ int main(void) {
             vi_attempted = false;
         }
 
+        bool global_ovl_active = false;
+        if (overlay.isReady() && overlay.isUsingVi2Global()) {
+            if (ctx.hid_ok) {
+                u64 btns = 0;
+                s32 lx = 0, ly = 0, rx = 0, ry = 0;
+                pollPluginPad(ctx.hid_ok, &btns, &lx, &ly, &rx, &ry);
+                constexpr u64 kComboTesla = HidNpadButton_L | HidNpadButton_Down | HidNpadButton_StickR;
+                constexpr u64 kComboQuick = HidNpadButton_Right | HidNpadButton_ZR;
+                const bool combo_now = ((btns & kComboTesla) == kComboTesla) ||
+                                       ((btns & kComboQuick) == kComboQuick);
+                const bool toggle_edge = combo_now && !prev_ovl_combo;
+                prev_ovl_combo = combo_now;
+                if (toggle_edge)
+                    logPlugin(&ctx, "[vi2-ovl] global Ultrahand combo pressed!\n");
+                mangohud::ovlHostPollGlobalInput(btns, lx, ly, rx, ry, toggle_edge);
+            }
+            global_ovl_active = mangohud::ovlHostIsVisible();
+            overlay.setGlobalRouteEnabled(global_ovl_active);
+        } else {
+            prev_ovl_combo = false;
+        }
+
         if (sampler_inited && (tick % 5u) == 0u) {
             MangoHudTelemetry snap{};
             sampler.sample(snap);
@@ -1000,7 +1063,9 @@ int main(void) {
             mutexUnlock(&ctx.lock);
         }
 
-        if (enabled && (overlay.isReady() || (ctx.sd_ok && (tick % 50u) == 0u))) {
+        const bool should_draw = overlay.isReady() &&
+                                 (!overlay.isUsingVi2Global() || global_ovl_active);
+        if (enabled && (should_draw || (ctx.sd_ok && (tick % 50u) == 0u))) {
             mangohud::FrameStats stats{};
             float graph[mangohud::FrametimeTracker::kGraphSize];
             size_t graph_n = 0;
@@ -1016,7 +1081,7 @@ int main(void) {
             seq     = ctx.frame_seq;
             mutexUnlock(&ctx.lock);
 
-            if (overlay.isReady())
+            if (should_draw)
                 overlay.draw(stats, graph, graph_n, frame, tel, seq > 0);
 
             if (ctx.sd_ok && seq != last_logged_seq && (tick % 50u) == 0u) {
@@ -1031,11 +1096,12 @@ int main(void) {
         }
 
         ++tick;
+        const s64 sleep_ns = global_ovl_active ? 33000000LL : 100000000LL;
         if (exit_event != INVALID_HANDLE) {
-            if (svcWaitSynchronizationSingle(exit_event, 100000000LL) != KERNELRESULT(TimedOut))
+            if (svcWaitSynchronizationSingle(exit_event, sleep_ns) != KERNELRESULT(TimedOut))
                 break;
         } else {
-            svcSleepThread(100000000LL); // 100 ms
+            svcSleepThread(sleep_ns);
         }
     }
 

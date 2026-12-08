@@ -9,17 +9,29 @@ class Vi2GlobalOverlay {
 public:
     using LogFn = void (*)(void* user, const char* line);
 
-    static constexpr uint32_t kWidth          = 512;
-    static constexpr uint32_t kHeight         = 160;
-    static constexpr uint32_t kPitchBytes     = kWidth * 4;              // 2048 B (256-byte aligned)
-    static constexpr uint32_t kSingleBufBytes = kPitchBytes * kHeight;   // 327680 B = 0x50000 (4 KiB aligned)
+    static constexpr uint32_t kWidth          = 1280;
+    static constexpr uint32_t kHeight         = 720;
+    static constexpr uint32_t kPitchBytes     = kWidth * 4;              // 5120 B (256-byte aligned)
+    static constexpr uint32_t kSingleBufBytes = kPitchBytes * kHeight;   // 3686400 B = 0x384000 (4 KiB aligned)
     static constexpr uint32_t kNumBufs        = 2;
-    static constexpr uint32_t kTotalBufBytes  = kSingleBufBytes * kNumBufs; // 655360 B = 0xA0000
+    static constexpr uint32_t kTotalBufBytes  = kSingleBufBytes * kNumBufs; // 7372800 B = 0x708000
 
     Result initialize(LogFn log_fn, void* log_user);
     void   shutdown();
 
     bool isReady() const { return m_ready; }
+
+    // Enables/disables the vi2:m2(0x8001) hardware overlay route on demand.
+    // Kept OFF at idle so screen0 (Home Menu / games) stays 100% live; turned ON
+    // while Ultrahand / global overlay is open and turned OFF immediately on close.
+    void setRouteEnabled(bool enable);
+    bool isRouteEnabled() const {
+#if defined(__SWITCH2__)
+        return m_vi2m2_enabled;
+#else
+        return false;
+#endif
+    }
 
     // Returns pointer to the current back-buffer (RGBA8888 pitch-linear) and stride in pixels.
     uint32_t* beginFrame(uint32_t* out_stride_px);

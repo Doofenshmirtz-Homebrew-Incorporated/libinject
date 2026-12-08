@@ -20,6 +20,13 @@ Result ovlHostHandleCommand(u32 command_id, const void* input, size_t input_size
                             void* output, size_t* output_size,
                             PluginServiceBuffers* buffers);
 
+/// Global VI2 overlay bridge (no subsdk9 game hook required):
+/// polls HID input into Ultrahand/.ovl and blits its 448x720 RGBA4444 framebuffer
+/// into a 1280x720 pitch-linear RGBA8888 surface.
+bool ovlHostIsVisible();
+void ovlHostPollGlobalInput(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, bool toggle_pressed);
+bool ovlHostBlitToRgba8888(uint32_t* dst, uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride_px);
+
 /// Tears down the .ovl runtime cleanly on plugin exit (no-op if never started).
 void ovlHostShutdown();
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vi_overlay.hpp"
+#include "ovl_host.hpp"
 #include "vi2_probe.hpp"
 
 #include <cstdio>
@@ -209,10 +210,15 @@ void ViOverlay::draw(const FrameStats& stats, const float* graph_ms, size_t grap
     uint32_t* fb = nullptr;
     uint32_t stride_px = 0;
     if (m_use_vi2_global) {
-        fb = m_vi2_global.beginFrame(&stride_px);
-        if (!fb)
+        uint32_t* full_fb = m_vi2_global.beginFrame(&stride_px);
+        if (!full_fb)
             return;
-        std::memset(fb, 0, Vi2GlobalOverlay::kSingleBufBytes);
+        std::memset(full_fb, 0, Vi2GlobalOverlay::kSingleBufBytes);
+        // Composite Ultrahand / Switch 1 .ovl (448x720) onto the left side of the 1280x720 plane.
+        (void)ovlHostBlitToRgba8888(full_fb, Vi2GlobalOverlay::kWidth, Vi2GlobalOverlay::kHeight, stride_px);
+        // Position the 320x136 MangoHud HUD cleanly at top-right so it never overlaps Ultrahand.
+        const uint32_t hud_x = Vi2GlobalOverlay::kWidth - kWidth - 16u;
+        fb = full_fb + 16u * stride_px + hud_x;
     } else {
         u32 stride_bytes = 0;
         fb = reinterpret_cast<uint32_t*>(framebufferBegin(&m_fb, &stride_bytes));
