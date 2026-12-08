@@ -16,7 +16,7 @@ older `plugins/mangohud.nso` if there is one.
 
 ## Config and log files
 
-- Plugin config: `sdmc:/kaihen/config/libinject-plugin.cfg`
+- Plugin config: `sdmc:/kaihen/config/libinject.conf`
 - Overlay settings: `sdmc:/kaihen/config/<mod_id>.ini` (e.g. `overlay.ini`, `mangohud.ini`)
 - Plugin log: `sdmc:/kaihen/logs/libinject-plugin.log`
 - Manager log: `sdmc:/kaihen/logs/libinject-manager.log`

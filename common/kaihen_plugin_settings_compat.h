@@ -170,14 +170,17 @@ static inline Result kaihenPluginSettingsHandle(const KaihenPluginSettingsTable*
             KaihenPluginSetting* setting = &table->settings[i];
             if (strncmp(setting->key, request.key, sizeof(request.key)) != 0)
                 continue;
-            KaihenPluginSetting updated = *setting;
-            updated.value = kaihenPluginSettingsClampCompat_(setting, request.value);
+            // The table holds the new value while apply runs, so an apply that
+            // persists the table saves it; a failed apply restores the old one.
+            const u8 previous = setting->value;
+            setting->value = kaihenPluginSettingsClampCompat_(setting, request.value);
             if (table->apply) {
-                const Result rc = table->apply(table->context, &updated);
-                if (R_FAILED(rc))
+                const Result rc = table->apply(table->context, setting);
+                if (R_FAILED(rc)) {
+                    setting->value = previous;
                     return rc;
+                }
             }
-            *setting = updated;
             return 0;
         }
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);

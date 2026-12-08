@@ -2,7 +2,7 @@
 // Resident kaiHEN helper plugin (/kaihen/plugins/libinject-plugin.nso).
 // Receives MangoHudFrameSample messages from the exlaunch-ounce subsdk9 hook,
 // polls Switch 2 hardware telemetry, and exposes live settings in ounce-hbmenu
-// persisted to sdmc:/kaihen/config/libinject-plugin.cfg.
+// persisted to sdmc:/kaihen/config/libinject.conf.
 #include "../../common/libinject_ipc.h"
 #include "../../core/include/mangohud_stats.hpp"
 #include "sys_control.hpp"
@@ -52,7 +52,9 @@ void __appExit(void) {}
 
 namespace {
 
-constexpr const char* kConfigPath        = "/kaihen/config/libinject-plugin.cfg";
+constexpr const char* kConfigPath        = "/kaihen/config/libinject.conf";
+// Older names, read once if kConfigPath is missing; the next save writes kConfigPath.
+constexpr const char* kLegacyConfigPath0 = "/kaihen/config/libinject-plugin.cfg";
 constexpr const char* kLegacyConfigPath1 = "/kaihen/config/mangohud-plugin.cfg";
 constexpr const char* kLegacyConfigPath2 = "/kaihen/mangohud-plugin.cfg";
 
@@ -185,7 +187,8 @@ void loadConfig(PluginContext* ctx) {
     FsFile f{};
     bool migrated = false;
     if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kConfigPath), FsOpenMode_Read, &f))) {
-        if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath1), FsOpenMode_Read, &f)) &&
+        if (R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath0), FsOpenMode_Read, &f)) &&
+            R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath1), FsOpenMode_Read, &f)) &&
             R_FAILED(fsFsOpenFile(&ctx->sd, setFsPath(kLegacyConfigPath2), FsOpenMode_Read, &f))) {
             saveConfig(ctx);
             return;

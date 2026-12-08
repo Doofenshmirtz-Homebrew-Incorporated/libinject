@@ -674,7 +674,7 @@ void fillSettingHoverInfo(const KaihenPluginSetting& item, HoverInfoModal& out) 
         std::snprintf(out.applies, sizeof(out.applies),
                       "Reboot required to take effect (read by HEN at boot).");
     } else if (std::strcmp(item.key, "enabled") == 0) {
-        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject-plugin.cfg");
+        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject.conf");
         std::snprintf(out.config_entry, sizeof(out.config_entry),
                       "enabled=%u  (default: 1)", out.state_on ? 1u : 0u);
         std::snprintf(out.summary, sizeof(out.summary),
@@ -687,7 +687,7 @@ void fillSettingHoverInfo(const KaihenPluginSetting& item, HoverInfoModal& out) 
         std::snprintf(out.applies, sizeof(out.applies),
                       "Applies live immediately and saves to SD.");
     } else if (std::strcmp(item.key, "telemetry") == 0) {
-        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject-plugin.cfg");
+        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject.conf");
         std::snprintf(out.config_entry, sizeof(out.config_entry),
                       "telemetry=%u  (default: 1)", out.state_on ? 1u : 0u);
         std::snprintf(out.summary, sizeof(out.summary),
@@ -701,7 +701,7 @@ void fillSettingHoverInfo(const KaihenPluginSetting& item, HoverInfoModal& out) 
         std::snprintf(out.applies, sizeof(out.applies),
                       "Applies live immediately and saves to SD.");
     } else if (std::strcmp(item.key, "logging") == 0) {
-        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject-plugin.cfg");
+        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject.conf");
         std::snprintf(out.config_entry, sizeof(out.config_entry),
                       "logging=%u  (default: 1)", out.state_on ? 1u : 0u);
         std::snprintf(out.summary, sizeof(out.summary),
@@ -714,7 +714,7 @@ void fillSettingHoverInfo(const KaihenPluginSetting& item, HoverInfoModal& out) 
         std::snprintf(out.applies, sizeof(out.applies),
                       "Applies live immediately and saves to SD.");
     } else {
-        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject-plugin.cfg");
+        std::snprintf(out.config_file, sizeof(out.config_file), "sdmc:/kaihen/config/libinject.conf");
         std::snprintf(out.config_entry, sizeof(out.config_entry),
                       "%s=%u", item.key, out.state_on ? 1u : 0u);
         std::snprintf(out.summary, sizeof(out.summary),
