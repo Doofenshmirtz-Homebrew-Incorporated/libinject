@@ -61,9 +61,9 @@ $(ULTRAHAND_LIB):
 	$(MAKE) -C $(ULTRAHAND_DIR) -f Makefile.switch2
 
 # 1. Resident kaiHEN helper plugin (/kaihen/plugins/libinject-plugin.nso)
-$(OUT)/libinject-plugin.elf: $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_probe.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o $(ULTRAHAND_LIB) $(OUT)/switch.specs
+$(OUT)/libinject-plugin.elf: $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o $(ULTRAHAND_LIB) $(OUT)/switch.specs
 	$(CXX) $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
-	    $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_probe.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o \
+	    $(OUT)/plugin_main.o $(OUT)/sys_control.o $(OUT)/vi_overlay.o $(OUT)/vi2_global_overlay.o $(OUT)/telemetry.o $(OVL_OBJS) ../core/build/mangohud_stats.o \
 	    -Wl,--start-group $(ULTRAHAND_LIB) -Wl,--end-group \
 	    -L$(PORTLIBS)/lib -lminizip -lz \
 	    -L$(KAIHEN_DIR)/build -lkaihen_plugin \

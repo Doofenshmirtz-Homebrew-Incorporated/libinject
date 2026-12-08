@@ -1,118 +1,154 @@
 // SPDX-License-Identifier: MIT
 #include "vi_overlay.hpp"
 #include "ovl_host.hpp"
-#include "vi2_probe.hpp"
+#include "../../hook/source/program/mangohud_font.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace mangohud {
 
 namespace {
 
-// Compact 5x7 ASCII bitmap font (ASCII 32..95, 5 columns per glyph, bit0=top).
-static const uint8_t kFont5x7[64][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, // ' '
-    {0x00,0x00,0x5F,0x00,0x00}, // '!'
-    {0x00,0x07,0x00,0x07,0x00}, // '"'
-    {0x14,0x7F,0x14,0x7F,0x14}, // '#'
-    {0x24,0x2A,0x7F,0x2A,0x12}, // '$'
-    {0x23,0x13,0x08,0x64,0x62}, // '%'
-    {0x36,0x49,0x55,0x22,0x50}, // '&'
-    {0x00,0x05,0x03,0x00,0x00}, // '''
-    {0x00,0x1C,0x22,0x41,0x00}, // '('
-    {0x00,0x41,0x22,0x1C,0x00}, // ')'
-    {0x14,0x08,0x3E,0x08,0x14}, // '*'
-    {0x08,0x08,0x3E,0x08,0x08}, // '+'
-    {0x00,0x50,0x30,0x00,0x00}, // ','
-    {0x08,0x08,0x08,0x08,0x08}, // '-'
-    {0x00,0x60,0x60,0x00,0x00}, // '.'
-    {0x20,0x10,0x08,0x04,0x02}, // '/'
-    {0x3E,0x51,0x49,0x45,0x3E}, // '0'
-    {0x00,0x42,0x7F,0x40,0x00}, // '1'
-    {0x42,0x61,0x51,0x49,0x46}, // '2'
-    {0x21,0x41,0x45,0x4B,0x31}, // '3'
-    {0x18,0x14,0x12,0x7F,0x10}, // '4'
-    {0x27,0x45,0x45,0x45,0x39}, // '5'
-    {0x3C,0x4A,0x49,0x49,0x30}, // '6'
-    {0x01,0x71,0x09,0x05,0x03}, // '7'
-    {0x36,0x49,0x49,0x49,0x36}, // '8'
-    {0x06,0x49,0x49,0x29,0x1E}, // '9'
-    {0x00,0x36,0x36,0x00,0x00}, // ':'
-    {0x00,0x56,0x36,0x00,0x00}, // ';'
-    {0x08,0x14,0x22,0x41,0x00}, // '<'
-    {0x14,0x14,0x14,0x14,0x14}, // '='
-    {0x00,0x41,0x22,0x14,0x08}, // '>'
-    {0x02,0x01,0x51,0x09,0x06}, // '?'
-    {0x32,0x49,0x79,0x41,0x3E}, // '@'
-    {0x7E,0x11,0x11,0x11,0x7E}, // 'A'
-    {0x7F,0x49,0x49,0x49,0x36}, // 'B'
-    {0x3E,0x41,0x41,0x41,0x22}, // 'C'
-    {0x7F,0x41,0x41,0x22,0x1C}, // 'D'
-    {0x7F,0x49,0x49,0x49,0x41}, // 'E'
-    {0x7F,0x09,0x09,0x09,0x01}, // 'F'
-    {0x3E,0x41,0x49,0x49,0x7A}, // 'G'
-    {0x7F,0x08,0x08,0x08,0x7F}, // 'H'
-    {0x00,0x41,0x7F,0x41,0x00}, // 'I'
-    {0x20,0x40,0x41,0x3F,0x01}, // 'J'
-    {0x7F,0x08,0x14,0x22,0x41}, // 'K'
-    {0x7F,0x40,0x40,0x40,0x40}, // 'L'
-    {0x7F,0x02,0x0C,0x02,0x7F}, // 'M'
-    {0x7F,0x04,0x08,0x10,0x7F}, // 'N'
-    {0x3E,0x41,0x41,0x41,0x3E}, // 'O'
-    {0x7F,0x09,0x09,0x09,0x06}, // 'P'
-    {0x3E,0x41,0x51,0x21,0x5E}, // 'Q'
-    {0x7F,0x09,0x19,0x29,0x46}, // 'R'
-    {0x46,0x49,0x49,0x49,0x31}, // 'S'
-    {0x01,0x01,0x7F,0x01,0x01}, // 'T'
-    {0x3F,0x40,0x40,0x40,0x3F}, // 'U'
-    {0x1F,0x20,0x40,0x20,0x1F}, // 'V'
-    {0x3F,0x40,0x38,0x40,0x3F}, // 'W'
-    {0x63,0x14,0x08,0x14,0x63}, // 'X'
-    {0x07,0x08,0x70,0x08,0x07}, // 'Y'
-    {0x61,0x51,0x49,0x45,0x43}, // 'Z'
-    {0x00,0x7F,0x41,0x41,0x00}, // '['
-    {0x02,0x04,0x08,0x10,0x20}, // '\'
-    {0x00,0x41,0x41,0x7F,0x00}, // ']'
-    {0x04,0x02,0x01,0x02,0x04}, // '^'
-    {0x40,0x40,0x40,0x40,0x40}, // '_'
-};
+// Exact 1:1 flightlessmango/MangoHud default color palette (0xRRGGBB).
+constexpr uint32_t kColBg      = 0x020202u;
+constexpr uint32_t kColGraphBg = 0x181818u;
+constexpr uint32_t kColGpu     = 0x2E9762u;
+constexpr uint32_t kColCpu     = 0x2E97CBu;
+constexpr uint32_t kColRam     = 0xC26693u;
+constexpr uint32_t kColApi     = 0xEB5B5Bu;
+constexpr uint32_t kColBat     = 0xFF9078u;
+constexpr uint32_t kColText    = 0xFFFFFFu;
+constexpr uint32_t kColMuted   = 0xC3C3C3u;
+constexpr uint32_t kColGraphLn = 0x00FF00u;
 
-constexpr uint32_t rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+inline void unpackRgb(uint32_t rgb, uint8_t* r, uint8_t* g, uint8_t* b) {
+    *r = static_cast<uint8_t>((rgb >> 16) & 0xFFu);
+    *g = static_cast<uint8_t>((rgb >>  8) & 0xFFu);
+    *b = static_cast<uint8_t>( rgb        & 0xFFu);
+}
+
+inline uint32_t packRgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return static_cast<uint32_t>(r) |
            (static_cast<uint32_t>(g) << 8) |
            (static_cast<uint32_t>(b) << 16) |
            (static_cast<uint32_t>(a) << 24);
 }
 
-void putPixel(uint32_t* fb, uint32_t stride_px, int x, int y, uint32_t col) {
-    if (x < 0 || y < 0 || x >= static_cast<int>(ViOverlay::kWidth) ||
-        y >= static_cast<int>(ViOverlay::kHeight))
+void blendPixel(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+                int x, int y, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (x < 0 || y < 0 || x >= max_w || y >= max_h || sa == 0)
         return;
-    fb[static_cast<size_t>(y) * stride_px + static_cast<size_t>(x)] = col;
+    uint32_t& dst = fb[static_cast<size_t>(y) * stride_px + static_cast<size_t>(x)];
+    if (sa == 255) {
+        dst = packRgba(sr, sg, sb, 255);
+        return;
+    }
+    const uint32_t d  = dst;
+    const uint32_t dr =  d        & 0xFFu;
+    const uint32_t dg = (d >>  8) & 0xFFu;
+    const uint32_t db = (d >> 16) & 0xFFu;
+    const uint32_t da = (d >> 24) & 0xFFu;
+    const uint32_t inv = 255u - sa;
+    const uint8_t or_ = static_cast<uint8_t>((sr * sa + dr * inv) / 255u);
+    const uint8_t og_ = static_cast<uint8_t>((sg * sa + dg * inv) / 255u);
+    const uint8_t ob_ = static_cast<uint8_t>((sb * sa + db * inv) / 255u);
+    const uint8_t oa_ = static_cast<uint8_t>(sa + (da * inv) / 255u);
+    dst = packRgba(or_, og_, ob_, oa_);
 }
 
-void fillRect(uint32_t* fb, uint32_t stride_px, int x, int y, int w, int h, uint32_t col) {
-    for (int py = y; py < y + h; ++py)
-        for (int px = x; px < x + w; ++px)
-            putPixel(fb, stride_px, px, py, col);
+void fillRect(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+              int x, int y, int w, int h, uint32_t rgb, uint8_t a) {
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    const uint32_t solid = packRgba(r, g, b, a);
+    for (int py = y; py < y + h; ++py) {
+        if (py < 0 || py >= max_h) continue;
+        for (int px = x; px < x + w; ++px) {
+            if (px < 0 || px >= max_w) continue;
+            fb[static_cast<size_t>(py) * stride_px + static_cast<size_t>(px)] = solid;
+        }
+    }
 }
 
-void drawText(uint32_t* fb, uint32_t stride_px, int x, int y, const char* s, uint32_t col, int scale = 2) {
+void drawLine(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+              int x0, int y0, int x1, int y1, uint32_t rgb, int thickness) {
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    const int dx = std::abs(x1 - x0);
+    const int dy = std::abs(y1 - y0);
+    const int sx = (x0 < x1) ? 1 : -1;
+    const int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    while (true) {
+        for (int oy = 0; oy < thickness; ++oy)
+            for (int ox = 0; ox < thickness; ++ox)
+                blendPixel(fb, stride_px, max_w, max_h, x0 + ox, y0 + oy, r, g, b, 255);
+        if (x0 == x1 && y0 == y1)
+            break;
+        const int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+
+int measureText(const char* s, bool small_font) {
+    if (!s) return 0;
+    const AaGlyph* glyphs = small_font ? kFont18Glyphs : kFont24Glyphs;
+    int w = 0;
     for (; *s; ++s) {
-        char c = *s;
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        if (c < 32 || c > 95) c = ' ';
-        const uint8_t* glyph = kFont5x7[c - 32];
-        for (int cx = 0; cx < 5; ++cx) {
-            const uint8_t bits = glyph[cx];
-            for (int cy = 0; cy < 7; ++cy) {
-                if (bits & (1u << cy))
-                    fillRect(fb, stride_px, x + cx * scale, y + cy * scale, scale, scale, col);
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c == 0xC2 && static_cast<unsigned char>(s[1]) == 0xB0) {
+            c = 127;
+            ++s;
+        }
+        if (c < 32 || c > 127) c = ' ';
+        w += glyphs[c - 32].advance;
+    }
+    return w;
+}
+
+void drawTextRaw(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+                 int x, int y, const char* s, uint8_t r, uint8_t g, uint8_t b, bool small_font) {
+    if (!s) return;
+    const AaGlyph* glyphs = small_font ? kFont18Glyphs : kFont24Glyphs;
+    const uint8_t* atlas  = small_font ? kFont18Alpha  : kFont24Alpha;
+    int pen_x = x;
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c == 0xC2 && static_cast<unsigned char>(s[1]) == 0xB0) {
+            c = 127;
+            ++s;
+        }
+        if (c < 32 || c > 127) c = ' ';
+        const AaGlyph& gl = glyphs[c - 32];
+        if (gl.w > 0 && gl.h > 0) {
+            const uint8_t* src = atlas + gl.offset;
+            for (int gy = 0; gy < gl.h; ++gy) {
+                for (int gx = 0; gx < gl.w; ++gx) {
+                    const uint8_t a = src[gy * gl.w + gx];
+                    if (a)
+                        blendPixel(fb, stride_px, max_w, max_h,
+                                   pen_x + gl.xoff + gx, y + gl.yoff + gy, r, g, b, a);
+                }
             }
         }
-        x += 6 * scale;
+        pen_x += gl.advance;
     }
+}
+
+void drawText(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+              int x, int y, const char* text, uint32_t rgb, bool small_font = false) {
+    uint8_t r, g, b;
+    unpackRgb(rgb, &r, &g, &b);
+    drawTextRaw(fb, stride_px, max_w, max_h, x + 1, y + 1, text, 0, 0, 0, small_font);
+    drawTextRaw(fb, stride_px, max_w, max_h, x, y, text, r, g, b, small_font);
+}
+
+void drawTextRight(uint32_t* fb, uint32_t stride_px, int max_w, int max_h,
+                   int right_x, int y, const char* text, uint32_t rgb, bool small_font = false) {
+    drawText(fb, stride_px, max_w, max_h, right_x - measureText(text, small_font), y, text, rgb, small_font);
 }
 
 const char* shortApi(uint8_t api) {
@@ -238,73 +274,144 @@ void ViOverlay::draw(const FrameStats& stats, const float* graph_ms, size_t grap
         return;
     }
 
-    // Translucent dark MangoHud backdrop
-    const uint32_t c_bg    = rgba(14, 16, 20, 175);
-    const uint32_t c_text  = rgba(245, 245, 245, 255);
-    const uint32_t c_gpu   = rgba(46, 204, 113, 255);
-    const uint32_t c_ram   = rgba(194, 110, 242, 255);
-    const uint32_t c_bat   = rgba(255, 170, 0, 255);
-    const uint32_t c_graph = rgba(0, 255, 80, 255);
-    const uint32_t c_gbg   = rgba(8, 10, 12, 210);
+    // Exact 1:1 MangoHud layout (matches modules/mangohud/mangohud_mod.cpp)
+    constexpr int W         = static_cast<int>(kWidth);
+    constexpr int padX      = 12;
+    constexpr int col2Right = 212;
+    constexpr int rowH      = 26;
+    constexpr int rightX    = W - padX;
 
-    fillRect(fb, stride_px, 0, 0, kWidth, kHeight, c_bg);
+    const bool has_gpu = (tel.valid_mask & (MANGOHUD_TEL_VALID_CLOCKS | MANGOHUD_TEL_VALID_TEMPS)) != 0;
+    const bool has_cpu = (tel.valid_mask & (MANGOHUD_TEL_VALID_CLOCKS | MANGOHUD_TEL_VALID_TEMPS | MANGOHUD_TEL_VALID_LOAD)) != 0;
+    const bool has_ram = frame.mem_used_bytes > 0;
+    const bool has_bat = (tel.valid_mask & (MANGOHUD_TEL_VALID_BATTERY | MANGOHUD_TEL_VALID_FAN)) != 0;
+    const bool has_res = (frame.width > 0 && frame.height > 0);
+    const bool has_fps = (has_game_frames && stats.total_frames > 0);
 
-    char line[48];
+    int total_h = 8;
+    if (has_gpu) total_h += rowH;
+    if (has_cpu) total_h += rowH;
+    if (has_ram) total_h += rowH;
+    total_h += rowH; // API / FPS row
+    if (has_fps && stats.total_frames >= 10) total_h += rowH; // 1% low
+    if (has_bat) total_h += rowH;
+    if (has_res) total_h += 22;
+    if (has_fps && graph_ms && graph_count > 1) total_h += 76;
+    total_h += 8;
+    if (total_h > static_cast<int>(kHeight)) total_h = static_cast<int>(kHeight);
+
+    fillRect(fb, stride_px, W, total_h, 0, 0, W, total_h, kColBg, 185);
+
     int y = 8;
+    char buf[64];
 
-    // Row 1: API + FPS + ms
-    drawText(fb, stride_px, 8, y, shortApi(frame.api), c_gpu, 2);
-    if (has_game_frames && stats.total_frames > 0) {
-        std::snprintf(line, sizeof(line), "%3.0f FPS %4.1fMS", stats.fps_avg, stats.frametime_avg_ms);
-    } else {
-        std::snprintf(line, sizeof(line), "WAITING GAME...");
-    }
-    drawText(fb, stride_px, 68, y, line, c_text, 2);
-    y += 18;
-
-    // Row 2: 1% & 0.1% lows
-    if (has_game_frames && stats.total_frames >= 10) {
-        std::snprintf(line, sizeof(line), "1%% %3.0f  0.1%% %3.0f", stats.fps_1pct_low, stats.fps_01pct_low);
-        drawText(fb, stride_px, 8, y, line, c_text, 2);
-    }
-    y += 18;
-
-    // Row 3: GPU / CPU telemetry (when available)
-    if (tel.valid_mask & (MANGOHUD_TEL_VALID_CLOCKS | MANGOHUD_TEL_VALID_TEMPS)) {
-        drawText(fb, stride_px, 8, y, "GPU", c_gpu, 2);
-        std::snprintf(line, sizeof(line), "%uMHZ %dC",
-                      tel.gpu_mhz, tel.soc_temp_mc != MANGOHUD_TEMP_NA ? tel.soc_temp_mc / 1000 : 0);
-        drawText(fb, stride_px, 68, y, line, c_text, 2);
-        y += 18;
+    if (has_gpu) {
+        drawText(fb, stride_px, W, total_h, padX, y, "GPU", kColGpu, false);
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_TEMPS) && tel.soc_temp_mc != MANGOHUD_TEMP_NA) {
+            std::snprintf(buf, sizeof(buf), "%d\xC2\xB0""C", tel.soc_temp_mc / 1000);
+            drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        }
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_CLOCKS) && tel.gpu_mhz > 0) {
+            std::snprintf(buf, sizeof(buf), "%uMHz", tel.gpu_mhz);
+            drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, false);
+        }
+        y += rowH;
     }
 
-    if (frame.mem_used_bytes > 0) {
-        drawText(fb, stride_px, 8, y, "RAM", c_ram, 2);
-        const unsigned mb = static_cast<unsigned>(frame.mem_used_bytes / (1024ULL * 1024ULL));
-        std::snprintf(line, sizeof(line), "%uMB", mb);
-        drawText(fb, stride_px, 68, y, line, c_text, 2);
-        y += 18;
-    } else if (tel.valid_mask & MANGOHUD_TEL_VALID_BATTERY) {
-        drawText(fb, stride_px, 8, y, "BAT", c_bat, 2);
-        std::snprintf(line, sizeof(line), "%u%%%s", tel.battery_permille / 10u, tel.charging == 1 ? "+" : "");
-        drawText(fb, stride_px, 68, y, line, c_text, 2);
-        y += 18;
+    if (has_cpu) {
+        drawText(fb, stride_px, W, total_h, padX, y, "CPU", kColCpu, false);
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_TEMPS) && tel.pcb_temp_mc != MANGOHUD_TEMP_NA) {
+            std::snprintf(buf, sizeof(buf), "%d\xC2\xB0""C", tel.pcb_temp_mc / 1000);
+            drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        } else if ((tel.valid_mask & MANGOHUD_TEL_VALID_LOAD) && tel.cpu_load_permille != MANGOHUD_U16_NA) {
+            std::snprintf(buf, sizeof(buf), "%u%%", static_cast<unsigned>(tel.cpu_load_permille / 10u));
+            drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        }
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_CLOCKS) && tel.cpu_mhz > 0) {
+            std::snprintf(buf, sizeof(buf), "%uMHz", tel.cpu_mhz);
+            drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, false);
+        }
+        y += rowH;
     }
 
-    // Frametime graph box at bottom
-    const int gx = 8, gy = kHeight - 40, gw = kWidth - 16, gh = 32;
-    fillRect(fb, stride_px, gx, gy, gw, gh, c_gbg);
-    if (graph_ms && graph_count > 1) {
-        const size_t step = graph_count > static_cast<size_t>(gw) ? 1 : 0;
-        (void)step;
-        for (int x = 0; x < gw; ++x) {
-            const size_t idx = (static_cast<size_t>(x) * graph_count) / static_cast<size_t>(gw);
-            float ms = graph_ms[idx];
-            if (ms < 0.0f) ms = 0.0f;
-            if (ms > 50.0f) ms = 50.0f;
-            const int py = gy + gh - 1 - static_cast<int>((ms / 50.0f) * static_cast<float>(gh - 2));
-            putPixel(fb, stride_px, gx + x, py, c_graph);
-            if (py + 1 < gy + gh) putPixel(fb, stride_px, gx + x, py + 1, c_graph);
+    if (has_ram) {
+        drawText(fb, stride_px, W, total_h, padX, y, "RAM", kColRam, false);
+        const float used_gb = static_cast<float>(frame.mem_used_bytes) / (1024.0f * 1024.0f * 1024.0f);
+        std::snprintf(buf, sizeof(buf), "%.1fGB", used_gb);
+        drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        if (frame.mem_total_bytes > 0) {
+            const float tot_gb = static_cast<float>(frame.mem_total_bytes) / (1024.0f * 1024.0f * 1024.0f);
+            std::snprintf(buf, sizeof(buf), "/%.1fGB", tot_gb);
+            drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColMuted, true);
+        }
+        y += rowH;
+    }
+
+    drawText(fb, stride_px, W, total_h, padX, y, shortApi(frame.api), kColApi, false);
+    if (has_fps) {
+        std::snprintf(buf, sizeof(buf), "%.0fFPS", stats.fps_avg);
+        drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        std::snprintf(buf, sizeof(buf), "%.1fms", stats.frametime_avg_ms);
+        drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, false);
+    } else if ((tel.valid_mask & MANGOHUD_TEL_VALID_CLOCKS) && tel.emc_mhz > 0) {
+        std::snprintf(buf, sizeof(buf), "EMC %uMHz", tel.emc_mhz);
+        drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColMuted, true);
+    }
+    y += rowH;
+
+    if (has_fps && stats.total_frames >= 10) {
+        drawText(fb, stride_px, W, total_h, padX, y, "1%", kColText, false);
+        std::snprintf(buf, sizeof(buf), "%.0fFPS", stats.fps_1pct_low);
+        drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        y += rowH;
+    }
+
+    if (has_bat) {
+        drawText(fb, stride_px, W, total_h, padX, y, "BAT", kColBat, false);
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_BATTERY) && tel.battery_permille != MANGOHUD_U16_NA) {
+            std::snprintf(buf, sizeof(buf), "%u%%%s",
+                          static_cast<unsigned>(tel.battery_permille / 10u),
+                          tel.charging == 1 ? "+" : "");
+            drawTextRight(fb, stride_px, W, total_h, col2Right, y, buf, kColText, false);
+        }
+        if ((tel.valid_mask & MANGOHUD_TEL_VALID_FAN) && tel.fan_duty_permille != MANGOHUD_U16_NA) {
+            std::snprintf(buf, sizeof(buf), "FAN %u%%", static_cast<unsigned>(tel.fan_duty_permille / 10u));
+            drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, true);
+        }
+        y += rowH;
+    }
+
+    if (has_res) {
+        drawText(fb, stride_px, W, total_h, padX, y, "RES", kColMuted, true);
+        std::snprintf(buf, sizeof(buf), "%ux%u", frame.width, frame.height);
+        drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, true);
+        y += 22;
+    }
+
+    if (has_fps && graph_ms && graph_count > 1) {
+        drawText(fb, stride_px, W, total_h, padX, y, "Frametime", kColText, true);
+        std::snprintf(buf, sizeof(buf), "%.1fms", stats.frametime_avg_ms);
+        drawTextRight(fb, stride_px, W, total_h, rightX, y, buf, kColText, true);
+        y += 20;
+
+        const int gx = padX;
+        const int gw = W - 2 * padX;
+        const int gh = total_h - y - 8;
+        if (gh > 4) {
+            fillRect(fb, stride_px, W, total_h, gx, y, gw, gh, kColGraphBg, 255);
+            int prev_x = -1, prev_y = -1;
+            const size_t denom = (graph_count > 1) ? (graph_count - 1) : 1;
+            for (size_t i = 0; i < graph_count; ++i) {
+                float ms = graph_ms[i];
+                if (ms < 0.0f) ms = 0.0f;
+                if (ms > 50.0f) ms = 50.0f;
+                const int px = gx + static_cast<int>((i * static_cast<size_t>(gw - 1)) / denom);
+                const int py = y + gh - 2 - static_cast<int>((ms / 50.0f) * static_cast<float>(gh - 4));
+                if (prev_x >= 0)
+                    drawLine(fb, stride_px, W, total_h, prev_x, prev_y, px, py, kColGraphLn, 2);
+                prev_x = px;
+                prev_y = py;
+            }
         }
     }
 

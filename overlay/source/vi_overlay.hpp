@@ -14,8 +14,8 @@ namespace mangohud {
 
 class ViOverlay {
 public:
-    static constexpr uint32_t kWidth  = 320;
-    static constexpr uint32_t kHeight = 136;
+    static constexpr uint32_t kWidth  = 352;
+    static constexpr uint32_t kHeight = 310;
 
     using LogFn = void (*)(void* user, const char* line);
 

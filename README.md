@@ -1,122 +1,131 @@
 # libinject
 
-An in-game overlay and mod API for Switch 2 (and Switch 1) games running under
-kaiHEN/okaiHEN. It gets loaded into a game as `subsdk9`, hooks NVN present and HID input,
-and gives modules a Dear ImGui menu, a HUD layer drawn on top of the game, a
-small config store and a log console.
+An in-game overlay host, mod SDK, and Switch 2 **global hardware overlay** (`vi2:v` + `vi2:m2`) for kaiHEN / okaiHEN.
 
-MangoHud ships as a standalone drop-in example overlay (`modules/build/mangohud-overlay.nso`),
-completely separate from the `subsdk9` host. `libinject` works on its own with zero
-baked-in overlays — drop any overlay `.nso` into `sdmc:/kaihen/modules/` and toggle
-it from **libinject Manager** (`libinject-manager.nro`).
+- **In-game runtime (`subsdk9`):** Hooks NVN / Vulkan present and HID input inside games, providing a Dear ImGui Hub, a HUD canvas, config persistence, a log console, and a C/C++ module ABI (`include/libinject.h`).
+- **Resident plugin (`libinject-plugin.nso`):** Runs globally under kaiHEN, providing hardware telemetry (clocks, temps, fan, battery), `/kaihen/config/` & `/kaihen/logs/` persistence, **built-in Ultrahand-Overlay** (`third_party/ultrahand-ounce`), and a **Switch 2 VI2 global hardware overlay** (`1280x720` Pitch-Linear RGBA8888 via `vi2:v` + `vi2:m2`) with a 1:1 NotoSans MangoHud panel that works on the Home Menu and over unhooked games.
+- **Standalone drop-in modules (`/kaihen/modules/*.nso`):** MangoHud (`mangohud-overlay.nso`) and `sample_mod.nso` ship as standalone ~4–6 KiB drop-in overlays with zero baked-in coupling to `subsdk9`.
+- **Manager NRO (`libinject-manager.nro`):** drako3d Dear ImGui app for toggling drop-in modules, LayeredFS auto-inject, and per-game `subsdk9` installs.
 
-## What you need
+---
 
-To build:
+## Prerequisites
 
-- devkitPro at `/opt/devkitpro` (or set `DEVKITPRO`) with:
-  - devkitA64 (tested with `aarch64-none-elf-gcc` 16.1.0)
-  - libounce (`switch2_cpu.mk`, `switch_rules`, `switch.specs`, `-lounce`)
-  - the usual tools: `elf2nso`, `elf2nro`, `nacptool`
-- [libokaihen](https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)
-  or stock upstream `kaiHEN`'s `libkaihen` (both work — `common/kaihen_plugin_settings_compat.h`
-  automatically falls back to an inline implementation when `<kaihen/plugin_settings.h>` is
-  absent). Clone and build it next to this repo (auto-detected at `../libokaihen` or
-  `third_party/libokaihen`), or pass `KAIHEN_DIR`:
+### Build dependencies
+
+- **devkitPro** at `/opt/devkitpro` (or set `DEVKITPRO`):
+  - `devkitA64` (tested with `aarch64-none-elf-gcc` 16.1.0)
+  - `libounce` (`switch2_cpu.mk`, `switch_rules`, `switch.specs`, `-lounce`, `-lounce_core`)
+  - `switch-minizip` and `switch-zlib` portlibs (used by vendored `third_party/ultrahand-ounce`)
+  - `elf2nso`, `elf2nro`, `nacptool`
+- **[libokaihen](https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git)** or upstream kaiHEN's `libkaihen` (both are supported; `common/kaihen_plugin_settings_compat.h` provides an inline fallback when `<kaihen/plugin_settings.h>` is absent). Clone and build it next to this repo (`../libokaihen` or `third_party/libokaihen`), or pass `KAIHEN_DIR`:
   ```sh
   git clone https://github.com/Doofenshmirtz-Homebrew-Incorporated/libokaihen.git ../libokaihen
   make -C ../libokaihen
-  make -j$(nproc)
-  # Or point at any libkaihen checkout (relative paths work):
-  make KAIHEN_DIR=../kaihen/libkaihen
   ```
-- Host `gcc`/`g++` with ASan/UBSan, only for `make test`.
+- Host `gcc`/`g++` with ASan/UBSan (optional, only for `make test`).
 
-Dear ImGui (1.91.8) and drako3d are vendored in `third_party/`, nothing to fetch.
+Dear ImGui (`1.91.8`), `drako3d`, and `ultrahand-ounce` are vendored under `third_party/` — nothing else to fetch.
 
-On the console:
+### Console requirements
 
-- A Switch 2 running kaiHEN 20261201 or later (LayeredFS is what loads `subsdk9`).
-- hbmenu, to launch the manager NRO.
+- Switch 2 running **kaiHEN 20261201 or later** (multi-module LayeredFS + plugin support).
+- `hbmenu` to launch `libinject-manager.nro`.
+
+---
 
 ## Building
 
 ```sh
+# Build everything (core, subsdk9, standalone modules, libinject-plugin.nso, libinject-manager.nro)
 make -j$(nproc)
+
+# Or point at a custom libkaihen checkout
+make -j$(nproc) KAIHEN_DIR=../kaihen/libkaihen
+
+# Build only the resident plugin (automatically builds vendored ultrahand-ounce)
+make -C overlay plugin -j$(nproc)
+
+# Run host unit tests
 make test
+
+# Clean all build outputs (including third_party/ultrahand-ounce/build_ns2)
+make clean
 ```
 
-Outputs:
+### Build outputs
 
-| File | What it is |
+| File | Description |
 | --- | --- |
-| `hook/deploy/subsdk9` | Standalone `libinject` in-game runtime (no overlays baked in). Also embedded in the manager NRO. |
-| `modules/build/mangohud-overlay.nso` | Standalone drop-in MangoHud **in-game overlay** (~6 KiB) → `sdmc:/kaihen/modules/mangohud-overlay.nso`. |
-| `modules/build/sample_mod.nso` | Minimal standalone drop-in example overlay (~4 KiB) → `sdmc:/kaihen/modules/`. |
-| `overlay/build/libinject-manager.nro` | **libinject Manager**: toggle installed overlays in `/kaihen/modules/`, toggle LayeredFS auto-inject, or install `subsdk9` per game. |
-| `overlay/build/libinject-plugin.nso` | Resident kaiHEN **helper plugin** (~119 KiB) → `sdmc:/kaihen/plugins/libinject-plugin.nso` (hardware telemetry + `/kaihen/config/` persistence + `/kaihen/logs/`). |
+| `hook/deploy/subsdk9` | Standalone `libinject` in-game runtime (no overlays baked in; also embedded in `libinject-manager.nro`). |
+| `overlay/build/libinject-plugin.nso` | Resident kaiHEN plugin: hardware telemetry, `/kaihen/config/` & `/kaihen/logs/`, built-in **Ultrahand-Overlay**, and **VI2 global hardware overlay** + 1:1 MangoHud. |
+| `overlay/build/libinject-manager.nro` | **libinject Manager** NRO for toggling modules in `/kaihen/modules/` and managing LayeredFS / per-game installs. |
+| `modules/build/mangohud-overlay.nso` | Standalone drop-in MangoHud in-game overlay (~6 KiB). |
+| `modules/build/sample_mod.nso` | Minimal standalone drop-in C example overlay (~4 KiB). |
 
-`hook/deploy/main.npdm` is also produced but isn't used; LayeredFS ignores it.
+---
 
-## Installing
+## Installing on Switch 2
 
-You need kaiHEN 20261201 or later, built with multi-module LayeredFS support
-(that's what loads `subsdk9` into games).
+### 1. Copy files to SD card
 
-### 1. Copy the files to your SD card
-
-| File | Copy to | Required? |
+| Built file | Destination on SD card | Notes |
 | --- | --- | --- |
-| `overlay/build/libinject-manager.nro` | `sdmc:/switch/` | Yes |
-| `hook/deploy/subsdk9` | `sdmc:/kaihen/libinject/subsdk9` | Yes, but the manager copies it there for you the first time you open it |
-| `overlay/build/libinject-plugin.nso` | `sdmc:/kaihen/plugins/` | No. Without it you get no clock/temperature/fan/battery readings and settings aren't saved |
-| `modules/build/mangohud-overlay.nso` (or any other overlay) | `sdmc:/kaihen/modules/` | No, but without an overlay there's nothing to show |
+| `overlay/build/libinject-plugin.nso` | `sdmc:/kaihen/plugins/libinject-plugin.nso` | Required for telemetry, config/log persistence, global Ultrahand, and VI2 global overlay. |
+| `overlay/build/libinject-manager.nro` | `sdmc:/switch/libinject-manager.nro` | Launch from hbmenu to manage modules and auto-inject. |
+| `hook/deploy/subsdk9` | `sdmc:/kaihen/libinject/subsdk9` | Copied automatically the first time you open `libinject-manager.nro`. |
+| `modules/build/mangohud-overlay.nso` | `sdmc:/kaihen/modules/mangohud-overlay.nso` | Drop-in in-game MangoHud overlay. |
 
-### 2. Turn it on
+### 2. Enable LayeredFS auto-inject
 
-Open **libinject Manager** from hbmenu and enable auto-inject, or edit
-`sdmc:/kaihen/config/kaihen.ini` yourself:
+Open **libinject Manager** from hbmenu and enable auto-inject, or edit `sdmc:/kaihen/config/kaihen.ini`:
 
 ```ini
 [modules]
 libinject = true   # load subsdk9 into every 64-bit game
-dropin = true      # load the overlays in /kaihen/modules/
+dropin = true      # load drop-in overlays from /kaihen/modules/
 ```
 
-The same keys under a `[game.<program id>]` section apply to one game only.
+The same keys under `[game.<program id>]` apply to a single game. To install `subsdk9` per-game instead of globally, use **Per-Game Hook Manager** inside `libinject-manager.nro` (copies to `sdmc:/kaihen/contents/<program id>/exefs/`).
 
-To turn a single overlay off, disable it in the manager (it renames the file
-to `.nso.disabled`).
+### 3. Enable the Switch 2 Global VI2 Overlay (Home Menu + unhooked games)
 
-### Only for some games
+In `sdmc:/kaihen/config/mangohud.ini` (or via kaiHEN Plugin Settings):
 
-Instead of auto-inject, you can install `subsdk9` into specific games: in the
-manager, open **Per-Game Hook Manager**, pick a game and press A. This copies
-`subsdk9` to `sdmc:/kaihen/contents/<program id>/exefs/` (both the `0100…` and
-`0400…` folders, so Switch 2 Editions work too). Press A again to remove it.
+```ini
+enabled=1
+telemetry=1
+logging=1
+vi_overlay=1
+```
 
-## Using it in game
+- On the Home Menu and in unhooked games, `libinject-plugin.nso` renders Ultrahand + 1:1 MangoHud on a native `1280x720` transparent hardware overlay plane (`vi2:v` + `vi2:m2`). `vi2:m2` stays **OFF at idle** and activates only while Ultrahand is open.
+- Inside a `subsdk9`-hooked game, `libinject-plugin.nso` automatically hands off to `subsdk9`'s NVN compositor so gameplay continues at full frame rate with zero stutter.
 
-- `+` and `-` together (default, configurable in the **Overlay** tab — includes
-  presets like `L+DDOWN+RS` and a live button recorder): open/close the 2-pane Hub
+---
+
+## Controls
+
+### Global Ultrahand-Overlay (Home Menu & in-game)
+
+- `L + D-Down + R3` **or** `D-Right + ZR`: open / close Ultrahand-Overlay
+- D-Pad / Left Stick + `A` / `B`: navigate menus
+
+### In-Game libinject Hub (`subsdk9`)
+
+- `+` and `-` together (default, rebindable in the **Overlay** tab): open / close the 2-pane Hub
 - `ZL` / `ZR`: switch tabs
-- D-Pad + `A`: move, enter/exit tabs (`Right`/`Left`), and toggle
-- Mouse (Joy-Con 2 `nmouse` / USB): move cursor, click widgets, drag title bar to move, drag bottom-right corner to resize (sensitivity adjustable in **Overlay** tab)
+- D-Pad + `A`: navigate, enter/exit tabs (`Right`/`Left`), toggle widgets
+- Mouse (Joy-Con 2 `nmouse` / USB): move cursor, click widgets, drag title bar / bottom-right corner
 - `B`: cancel active widget or close
 
-Game input is blocked while the menu is open. Built-in tabs are **Overlays** (lists every
-loaded drop-in overlay with live HUD toggle and tab jump), **Console**, **Inspector**
-(loaded modules, swapchain info), **kaiHEN Plugins** and **Overlay** (size, UI scale,
-mouse sensitivity, hotkeys, and LayeredFS settings). Any `.nso` enabled in `sdmc:/kaihen/modules/` adds its own tab and/or HUD layer.
+Game input is blocked while the Hub is open. Built-in tabs: **Overlays**, **Console**, **Inspector**, **kaiHEN Plugins**, and **Overlay**.
 
-## Writing a module
+---
 
-Include `include/libinject.h` (pure C ABI) or `include/libinject.hpp` (header-only
-C++ wrapper with `libinject::Module`, `ConfigVar<T>`, and `HudCanvas`) and build against
-the freestanding module SDK in `modules/sdk/` (see `modules/Makefile`). Each module compiles
-to a tiny (~4–6 KiB) standalone NSO with only a single weak dynamic import (`libinjectGetApi`)
-and zero symbol collisions with sibling modules. Drop it into `sdmc:/kaihen/modules/` —
-no kaiHEN plugin process needed.
+## Writing a Drop-In Module
+
+Include `include/libinject.h` (pure C ABI) or `include/libinject.hpp` (header-only C++ wrapper) and build against the freestanding module SDK in `modules/sdk/` (see `modules/Makefile` and [docs/MODULE_SDK.md](docs/MODULE_SDK.md)). Each module compiles to a ~4–6 KiB standalone NSO with a single weak dynamic import (`libinjectGetApi`) and drops straight into `sdmc:/kaihen/modules/`.
 
 ```c
 #include "libinject.h"
@@ -143,49 +152,26 @@ LIBINJECT_REGISTER_MODULE(registerMyMod) {
 }
 ```
 
-What's in the API (`LIBINJECT_ABI_VERSION == 2`):
+See `examples/sample_mod/sample_mod.c` and `modules/mangohud/mangohud_mod.cpp` for complete examples.
 
-- `api->ui.*`: ImGui widgets through a C function table, so your module
-  doesn't have to match the host's ImGui build.
-- `api->hud.*`: text, boxes, lines and graphs drawn onto the game's swapchain.
-  Set `OUNCE_ENTRY_HAS_HUD` and implement `on_draw_hud`.
-- `api->cfg.get_*/set_*`: `int`/`bool`/`float` keys. Stored in memory, and
-  saved to `sdmc:/kaihen/config/<mod_id>.ini` when `libinject-plugin.nso` is
-  running (logs go to `sdmc:/kaihen/logs/`).
-- `api->sys.log`: writes to the Console tab (last 128 lines).
-- `api->hook.*`: symbol lookup and code patching.
+---
 
-Other `subsdk` modules can get the API from `libinjectGetApi(2)` (or
-`ounceOverlayGetApi(2)`) exported by `subsdk9`. Registering from a constructor
-is fine; it doesn't depend on load order.
+## Game Compatibility Notes
 
-See `examples/sample_mod/sample_mod.c` for a full example with a tab, config,
-logging and a HUD badge.
+- Unity games calling `nvnLoadCProcs(NULL, ...)` and games calling `nvnBootstrapLoader` directly are handled by intercepting `nvnDeviceGetProcAddress` and tracking devices per window/queue.
+- Supported swapchain formats: `RGBA8`, `BGRA8`, `RGBX8`, `RGB10A2`, and HDR `RGBA16F` / `RGBX16F`.
 
-## Game compatibility notes
+---
 
-- Unity games and others that use `nvnLoadCProcs(NULL, ...)` (Pokémon Mystery
-  Dungeon, Brilliant Diamond): the hook also intercepts
-  `nvnDeviceGetProcAddress` itself, otherwise the game would overwrite it with
-  the unhooked one.
-- Games that call `nvnBootstrapLoader` directly (Pokémon Legends: Z-A): handled
-  through the same interceptor. Multi-device games are tracked per window/queue.
-- Swapchain formats: `RGBA8`, `BGRA8`, `RGBX8`, `RGB10A2`, and HDR `RGBA16F` /
-  `RGBX16F`.
-- Switch 1 games are less tested. Some don't launch with the Vulkan present hook
-  enabled.
+## Repository Layout
 
-## Layout
-
-- `include/`: public C API (`libinject.h`, `ounce_overlay.h`) and header-only C++ wrapper (`libinject.hpp`)
-- `hook/`: the standalone `subsdk9` runtime, based on [ouncebrew/exlaunch-ounce](https://github.com/ouncebrew/exlaunch-ounce)
-  - `source/program/main.cpp`: NVN/Vulkan/HID hooks, ELF symbol lookup
-  - `source/program/nvn_hud.cpp`: draws HUD/menu onto the swapchain
-  - `source/program/overlay_host.cpp`: module registry, menu, HUD canvas, console, config
-  - `source/program/builtin_mods.cpp`: built-in tabs (**Overlays**, Console, Inspector, kaiHEN Plugins, Overlay)
-- `modules/`: standalone drop-in overlay `.nso` builds for `sdmc:/kaihen/modules/`
-  - `sdk/`: freestanding Switch 2 MOD0 crt0, linker script, and `DT_INIT` registration glue
-  - `mangohud/`: standalone MangoHud overlay (`modules/build/mangohud-overlay.nso`)
-- `core/`: MangoHud config parser and frame stats, plus the host tests
-- `overlay/`: `libinject-manager.nro` (general overlay & LayeredFS manager) and `libinject-plugin.nso` kaiHEN helper plugin
-- `examples/sample_mod/`: minimal drop-in module (`modules/build/sample_mod.nso`)
+- `include/`: Public C ABI (`libinject.h`, `ounce_overlay.h`) and C++ wrapper (`libinject.hpp`)
+- `common/`: Shared IPC headers (`mangohud_ipc.h`, `ovlloader_ipc.h`, `kaihen_plugin_settings_compat.h`)
+- `core/`: Portable MangoHud config parser, frametime stats, and host tests
+- `hook/`: Standalone `subsdk9` in-game runtime (NVN/Vulkan/HID hooks, compositor, built-in tabs)
+- `modules/`: Freestanding drop-in `.nso` module SDK (`sdk/`) and standalone MangoHud (`mangohud/`)
+- `overlay/`: `libinject-plugin.nso` (telemetry, VI2 global overlay, embedded Ultrahand host, 1:1 MangoHud) and `libinject-manager.nro`
+- `ovlloader/`: Switch 1 `.ovl` virtual framebuffer & loader runtime (compiled into `libinject-plugin.nso`)
+- `third_party/`: Vendored `imgui`, `drako3d`, and `ultrahand-ounce`
+- `examples/sample_mod/`: Minimal drop-in module example
+- `docs/`: Technical documentation ([VI2_GLOBAL_OVERLAY.md](docs/VI2_GLOBAL_OVERLAY.md), [MODULE_SDK.md](docs/MODULE_SDK.md), [FALLBACK-INGAME-RENDERER.md](docs/FALLBACK-INGAME-RENDERER.md))

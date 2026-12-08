@@ -1,6 +1,13 @@
 # Switch 2 Global Overlay via `vi2.autogen` (`vi2:v` / `vi2:m2`)
 
-- **Date:** 2026-12-07
+- **Date:** 2026-12-07 (Live-verified on Switch 2 hardware: 2026-12-08)
+- **Implementation:** `overlay/source/vi2_global_overlay.{hpp,cpp}`, `overlay/source/vi_overlay.{hpp,cpp}`, `overlay/source/plugin_main.cpp`
+- **Live Hardware Status:** **Working** — `1280x720` transparent Pitch-Linear RGBA8888 global overlay on `disp@1` (`overlay`), running built-in **Ultrahand-Overlay** (`third_party/ultrahand-ounce`) + 1:1 NotoSans **MangoHud** over the Home Menu and unhooked games, with automatic handoff to `subsdk9` in-game.
+  - Verified wire corrections from live bring-up:
+    - `IUserQuickSession cmd 101` (`OpenDisplay`) takes **12 packed bytes** (`{ u64 name, u32 notif_idx }`, `__attribute__((packed))`), not 16 B.
+    - `vi2:m2 cmd 521` (24 B) takes `{ u64 screen_name, u64 kind (=1), u64 client_id }` matching `grv cmd 101`'s `{ u64 client_id, u64 flags }`.
+    - Framebuffer memory must come from `MemType_Heap` (`aligned_alloc` / `svcSetHeapSize`), never static `.bss`.
+    - `vi2:m2` selector `0x8001` (priority `-31`) stays **OFF at idle** and enables (`cmd 526 mode=2`) only while the global overlay is open on non-hooked screens, dynamically refreshing `screen0` via `pm:dmnt`.
 - **Target binary:** `vi2.autogen` (`0400000000000063`, main SHA-256 `44486847d5bf8a85215299f5c983ca01c17acd33ad3797c9a71513f4b4af9514`)
 - **Primary evidence:**
   - `/home/miella/Documents/ns2/Documentation/SystemDump/vi2.autogen__dcd8d4fdc054e3f9388cc8f4249bd236/exefs/main`
