@@ -51,7 +51,10 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src ounce-devkit bash -euo pipefail -c '
             make -j"$(nproc)" -C third_party/libokaihen
-            make -j"$(nproc)"
+            make -j"$(nproc)" core
+            make -j"$(nproc)" hook
+            make -j"$(nproc)" modules
+            make -j"$(nproc)" overlay
           '
 
       - name: Package release bundle
@@ -72,6 +75,9 @@ jobs:
           cp hook/deploy/subsdk9 out/libinject/subsdk9
           cp overlay/build/libinject-plugin.nso out/plugins/
           cp modules/build/mangohud-overlay.nso out/modules/
+          cp modules/build/cheatengine.nso out/modules/
+          cp modules/build/sysctrl.nso out/modules/
+          cp modules/build/gametweaks.nso out/modules/
           cp modules/build/sample_mod.nso out/modules/sample_mod.nso.disabled
           (cd out && zip -q -r -X "../dist/${archive}" programs libinject plugins modules)
           (cd dist && sha256sum "$archive" > SHA256SUMS.txt)
